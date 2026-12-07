@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "closed-contract-eval"
-version = "0.1.0"
-description = "Mechanical closed-contract scope verifier, anti-hallucination citation checker, and repository hygiene scanner for AI coding agents."
+version = "0.2.0"
+description = "Mechanical closed-contract scope verifier, anti-hallucination citation checker, repository hygiene scanner, and file/tool-schema drift detector for AI coding agents."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"

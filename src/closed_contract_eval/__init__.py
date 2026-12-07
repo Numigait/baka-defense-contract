@@ -7,19 +7,27 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from closed_contract_eval.citations import verify_citations
+from closed_contract_eval.drift import (
+    build_integrity_manifest,
+    verify_integrity_manifest,
+    write_integrity_manifest,
+)
 from closed_contract_eval.hygiene import scan_residues_and_secrets
 from closed_contract_eval.scope import snapshot_tree, verify_closed_scope
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ContractReport",
     "__version__",
+    "build_integrity_manifest",
     "evaluate_contract",
     "scan_residues_and_secrets",
     "snapshot_tree",
     "verify_citations",
     "verify_closed_scope",
+    "verify_integrity_manifest",
+    "write_integrity_manifest",
 ]
 
 
@@ -32,6 +40,7 @@ class ContractReport:
     scope: dict[str, Any] | None = None
     citations: dict[str, Any] | None = None
     hygiene: dict[str, Any] | None = None
+    drift: dict[str, Any] | None = None
     errors: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -44,6 +53,7 @@ class ContractReport:
             "scope": self.scope,
             "citations": self.citations,
             "hygiene": self.hygiene,
+            "drift": self.drift,
         }
 
 
@@ -59,14 +69,16 @@ def evaluate_contract(
     citations: Sequence[str | Mapping[str, Any]] | str | None = None,
     require_citations: bool = False,
     check_hygiene: bool = True,
+    manifest: Mapping[str, Any] | None = None,
     ignore: Sequence[str] | None = None,
     include_default_ignore: bool = True,
 ) -> ContractReport:
-    """Run scope, citation, and hygiene checks and return a fail-closed ContractReport."""
+    """Run scope, citation, hygiene, and integrity-drift checks and return a fail-closed ContractReport."""
     errors: list[str] = []
     scope_result: dict[str, Any] | None = None
     citations_result: dict[str, Any] | None = None
     hygiene_result: dict[str, Any] | None = None
+    drift_result: dict[str, Any] | None = None
 
     wants_scope = (
         before_snap is not None
@@ -111,7 +123,19 @@ def evaluate_contract(
             include_default_ignore=include_default_ignore,
         )
 
-    executed = [res for res in (scope_result, citations_result, hygiene_result) if res is not None]
+    if manifest is not None:
+        drift_result = verify_integrity_manifest(
+            root,
+            manifest,
+            ignore=ignore,
+            include_default_ignore=include_default_ignore,
+        )
+
+    executed = [
+        res
+        for res in (scope_result, citations_result, hygiene_result, drift_result)
+        if res is not None
+    ]
     if not executed and not errors:
         errors.append("No evaluation checks were executed")
 
@@ -122,5 +146,6 @@ def evaluate_contract(
         scope=scope_result,
         citations=citations_result,
         hygiene=hygiene_result,
+        drift=drift_result,
         errors=tuple(errors),
     )

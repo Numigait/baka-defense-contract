@@ -207,7 +207,15 @@ def match_glob(rel_path: str, pattern: str, *, case_sensitive: bool = True) -> b
 
 def safe_resolve_root(root: str | Path) -> Path:
     """Validate that root exists, is a real directory, and is not a symlink/reparse point."""
-    root_path = Path(root)
+    try:
+        raw_s = os.fspath(root)
+    except TypeError as exc:
+        raise ValueError("Root path must be a path string or PathLike") from exc
+    if not isinstance(raw_s, str) or not raw_s.strip():
+        raise ValueError("Root path must be non-empty")
+    if has_control_chars(raw_s):
+        raise ValueError("Root path contains forbidden control characters")
+    root_path = Path(raw_s)
     try:
         st = os.lstat(root_path)
     except OSError as exc:

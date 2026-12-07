@@ -15,12 +15,16 @@ if __package__ in (None, ""):
 
 from closed_contract_eval import (
     __version__,
+    build_integrity_manifest,
     evaluate_contract,
     snapshot_tree,
     verify_citations,
     verify_closed_scope,
+    verify_integrity_manifest,
+    write_integrity_manifest,
 )
 from closed_contract_eval.citations import extract_citations_from_text
+from closed_contract_eval.drift import _write_json_atomic_safe
 
 _ALLOWED_CONTRACT_KEYS: frozenset[str] = frozenset(
     {
@@ -56,18 +60,43 @@ def _emit_json(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
 
 
-def _load_json_file(path: str, label: str) -> Any:
+def _strict_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant is forbidden: {token!r}")
+
+
+def _load_json_file(path: str, label: str, *, require_object: bool = False) -> Any:
+    if not isinstance(path, str) or not path.strip():
+        raise RuntimeError(f"Invalid empty {label} file path")
     try:
         raw = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
         raise RuntimeError(f"Unable to read {label} file {path!r}: {exc.strerror or exc}") from exc
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Invalid JSON in {label} file {path!r}: {exc.msg}") from exc
+        data = json.loads(
+            raw,
+            object_pairs_hook=_strict_pairs_hook,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, ValueError) as exc:
+        msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+        raise RuntimeError(f"Invalid JSON in {label} file {path!r}: {msg}") from exc
+    if require_object and not isinstance(data, dict):
+        raise RuntimeError(f"{label} file {path!r} must contain a JSON object")
+    return data
 
 
 def _load_citations_file(path: str, fmt: str) -> list[Any]:
+    if not isinstance(path, str) or not path.strip():
+        raise RuntimeError("Invalid empty citations file path")
     effective_fmt = fmt
     if effective_fmt == "auto":
         effective_fmt = "json" if Path(path).suffix.lower() == ".json" else "text"
@@ -125,7 +154,7 @@ def _merge_str_list(base: Any, extra: Sequence[str] | None, field_name: str) -> 
 def _build_parser() -> _StrictArgumentParser:
     parser = _StrictArgumentParser(
         prog="closed-contract-eval",
-        description="Mechanical closed-contract scope, citation, and hygiene evaluator.",
+        description="Mechanical closed-contract scope, citation, hygiene, and integrity-drift evaluator.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -169,7 +198,7 @@ def _build_parser() -> _StrictArgumentParser:
     p_cit.add_argument("--citation", action="append", default=None, help="Direct 'path:line' or 'path:start-end' spec.")
     p_cit.add_argument("--require-non-empty", action="store_true", help="Fail if zero citations are provided/found.")
 
-    p_all = subparsers.add_parser("check-all", help="Run scope, citations, and hygiene checks together.")
+    p_all = subparsers.add_parser("check-all", help="Run scope, citations, hygiene, and drift checks together.")
     p_all.add_argument("--root", default=".", help="Root directory to evaluate (default: '.').")
     p_all.add_argument("--contract", help="Optional JSON contract file.")
     p_all.add_argument("--before", help="Path to before-change snapshot JSON.")
@@ -186,9 +215,61 @@ def _build_parser() -> _StrictArgumentParser:
         help="Format of --citations file.",
     )
     p_all.add_argument("--require-citations", action="store_true", help="Require at least one valid citation.")
+    p_all.add_argument("--manifest", help="Optional frozen integrity/tool-schema manifest JSON to verify for drift.")
     p_all.add_argument("--skip-hygiene", action="store_true", help="Skip residue and secret hygiene scan.")
     p_all.add_argument("--ignore", action="append", default=None, help="Glob pattern to ignore (repeatable).")
     p_all.add_argument(
+        "--no-default-ignore",
+        action="store_true",
+        help="Do not include default ignore patterns (.git, .git/**).",
+    )
+
+    p_freeze = subparsers.add_parser(
+        "freeze-manifest",
+        help="Freeze deterministic file and third-party tool-schema Merkle hashes into a manifest JSON.",
+    )
+    p_freeze.add_argument("--root", default=".", help="Root directory to hash (default: '.').")
+    p_freeze.add_argument("-o", "--output", help="Optional path to atomically write the manifest JSON.")
+    p_freeze.add_argument(
+        "--include",
+        action="append",
+        default=None,
+        help="Watched file glob pattern (repeatable; defaults to '**' if no --tool-schemas given).",
+    )
+    p_freeze.add_argument(
+        "--tool-schemas",
+        action="append",
+        default=None,
+        help="Relative directory containing third-party MCP/tool schemas to Merkle-hash (repeatable).",
+    )
+    p_freeze.add_argument(
+        "--algorithm",
+        choices=("sha256", "md5"),
+        default="sha256",
+        help="Hash algorithm: sha256 (default) or md5.",
+    )
+    p_freeze.add_argument("--ignore", action="append", default=None, help="Glob pattern to ignore (repeatable).")
+    p_freeze.add_argument(
+        "--no-default-ignore",
+        action="store_true",
+        help="Do not include default ignore patterns (.git, .git/**).",
+    )
+
+    p_drift = subparsers.add_parser(
+        "verify-drift",
+        help="Verify watched files and third-party tool-schema Merkle hashes against a frozen manifest.",
+    )
+    p_drift.add_argument("--root", default=".", help="Root directory to check (default: '.').")
+    p_drift.add_argument("--manifest", required=True, help="Path to frozen integrity manifest JSON.")
+    p_drift.add_argument("--include", action="append", default=None, help="Override watched file glob (repeatable).")
+    p_drift.add_argument(
+        "--tool-schemas",
+        action="append",
+        default=None,
+        help="Override third-party tool-schema directory (repeatable).",
+    )
+    p_drift.add_argument("--ignore", action="append", default=None, help="Glob pattern to ignore (repeatable).")
+    p_drift.add_argument(
         "--no-default-ignore",
         action="store_true",
         help="Do not include default ignore patterns (.git, .git/**).",
@@ -206,29 +287,24 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
         ignore=effective_ignore,
         include_default_ignore=not args.no_default_ignore,
     )
-    if args.output:
-        try:
-            out_path = Path(args.output)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(
-                json.dumps(snap, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            raise RuntimeError(f"Unable to write snapshot to {args.output!r}: {exc.strerror or exc}") from exc
+    if snap["anomalies"]:
+        _emit_json(snap)
+        return 2
+    if args.output is not None:
+        _write_json_atomic_safe(snap, args.output, label="Snapshot output")
     _emit_json(snap)
-    return 0 if not snap["anomalies"] else 2
+    return 0
 
 
 def _cmd_verify_scope(args: argparse.Namespace) -> int:
     contract = _load_contract_config(args.contract)
-    before_snap = _load_json_file(args.before, "before snapshot")
+    before_snap = _load_json_file(args.before, "before snapshot", require_object=True)
 
     ignore_list = _merge_str_list(contract.get("ignore"), args.ignore, "ignore")
     effective_ignore = ignore_list if (ignore_list or "ignore" in contract or args.ignore is not None) else None
 
-    if args.after:
-        after_snap = _load_json_file(args.after, "after snapshot")
+    if args.after is not None:
+        after_snap = _load_json_file(args.after, "after snapshot", require_object=True)
     else:
         after_snap = snapshot_tree(
             args.root,
@@ -257,11 +333,11 @@ def _cmd_verify_scope(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_citations(args: argparse.Namespace) -> int:
-    if not args.input and not args.citation:
+    if args.input is None and not args.citation:
         raise RuntimeError("verify-citations requires --input or at least one --citation")
 
     combined: list[Any] = []
-    if args.input:
+    if args.input is not None:
         combined.extend(_load_citations_file(args.input, args.format))
     if args.citation:
         combined.extend(args.citation)
@@ -275,26 +351,45 @@ def _cmd_check_all(args: argparse.Namespace) -> int:
     contract = _load_contract_config(args.contract)
 
     scope_flags_used = bool(
-        args.contract
-        or args.after
-        or args.allowed
-        or args.forbidden
-        or args.declared_modified
+        args.contract is not None
+        or args.after is not None
+        or args.allowed is not None
+        or args.forbidden is not None
+        or args.declared_modified is not None
         or args.disallow_deletions
     )
-    if scope_flags_used and not args.before:
+    if scope_flags_used and args.before is None:
         raise RuntimeError(
             "Scope options (--contract, --after, --allowed, --forbidden, --declared-modified, --disallow-deletions) require --before"
         )
 
-    if args.skip_hygiene and not args.before and not args.citations and not args.require_citations:
+    if (
+        args.skip_hygiene
+        and args.before is None
+        and args.citations is None
+        and not args.require_citations
+        and args.manifest is None
+    ):
         raise RuntimeError("check-all requires at least one active check")
 
     ignore_list = _merge_str_list(contract.get("ignore"), args.ignore, "ignore")
     effective_ignore = ignore_list if (ignore_list or "ignore" in contract or args.ignore is not None) else None
 
-    before_snap = _load_json_file(args.before, "before snapshot") if args.before else None
-    after_snap = _load_json_file(args.after, "after snapshot") if args.after else None
+    before_snap = (
+        _load_json_file(args.before, "before snapshot", require_object=True)
+        if args.before is not None
+        else None
+    )
+    after_snap = (
+        _load_json_file(args.after, "after snapshot", require_object=True)
+        if args.after is not None
+        else None
+    )
+    manifest_data = (
+        _load_json_file(args.manifest, "integrity manifest", require_object=True)
+        if args.manifest is not None
+        else None
+    )
 
     has_allowed = ("allowed_globs" in contract) or (args.allowed is not None)
     allowed = _merge_str_list(contract.get("allowed_globs"), args.allowed, "allowed_globs") if has_allowed else None
@@ -306,7 +401,11 @@ def _cmd_check_all(args: argparse.Namespace) -> int:
     allow_deletions = contract.get("allow_deletions", True) and (not args.disallow_deletions)
     require_citations = contract.get("require_citations", False) or bool(args.require_citations)
 
-    citations_data = _load_citations_file(args.citations, args.citations_format) if args.citations else None
+    citations_data = (
+        _load_citations_file(args.citations, args.citations_format)
+        if args.citations is not None
+        else None
+    )
 
     report = evaluate_contract(
         args.root,
@@ -319,11 +418,45 @@ def _cmd_check_all(args: argparse.Namespace) -> int:
         citations=citations_data,
         require_citations=require_citations,
         check_hygiene=not args.skip_hygiene,
+        manifest=manifest_data,
         ignore=effective_ignore,
         include_default_ignore=not args.no_default_ignore,
     )
     _emit_json(report.to_dict())
     return report.exit_code
+
+
+def _cmd_freeze_manifest(args: argparse.Namespace) -> int:
+    manifest = build_integrity_manifest(
+        args.root,
+        include_globs=args.include,
+        tool_schema_dirs=args.tool_schemas,
+        algorithm=args.algorithm,
+        ignore=args.ignore,
+        include_default_ignore=not args.no_default_ignore,
+    )
+    total = len(manifest["files"]) + len(manifest["tool_schemas"])
+    if manifest["anomalies"] or total == 0:
+        _emit_json(manifest)
+        return 2
+    if args.output is not None:
+        write_integrity_manifest(manifest, args.output)
+    _emit_json(manifest)
+    return 0
+
+
+def _cmd_verify_drift(args: argparse.Namespace) -> int:
+    manifest = _load_json_file(args.manifest, "integrity manifest", require_object=True)
+    result = verify_integrity_manifest(
+        args.root,
+        manifest,
+        include_globs=args.include,
+        tool_schema_dirs=args.tool_schemas,
+        ignore=args.ignore,
+        include_default_ignore=not args.no_default_ignore,
+    )
+    _emit_json(result)
+    return 0 if result["passed"] else 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -335,6 +468,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 1
 
     try:
+        if hasattr(args, "root") and (not isinstance(args.root, str) or not args.root.strip()):
+            raise RuntimeError("Root path must be non-empty")
         if args.command == "snapshot":
             return _cmd_snapshot(args)
         if args.command == "verify-scope":
@@ -343,9 +478,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_verify_citations(args)
         if args.command == "check-all":
             return _cmd_check_all(args)
+        if args.command == "freeze-manifest":
+            return _cmd_freeze_manifest(args)
+        if args.command == "verify-drift":
+            return _cmd_verify_drift(args)
         sys.stderr.write(f"Unknown command: {args.command}\n")
         return 1
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 1
 

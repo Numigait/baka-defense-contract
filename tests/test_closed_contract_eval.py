@@ -25,11 +25,15 @@ if str(SRC_DIR) not in sys.path:
 
 from closed_contract_eval import (  # noqa: E402
     ContractReport,
+    __version__,
+    build_integrity_manifest,
     evaluate_contract,
     scan_residues_and_secrets,
     snapshot_tree,
     verify_citations,
     verify_closed_scope,
+    verify_integrity_manifest,
+    write_integrity_manifest,
 )
 from closed_contract_eval.citations import extract_citations_from_text  # noqa: E402
 from closed_contract_eval.cli import main as cli_main  # noqa: E402
@@ -1006,6 +1010,586 @@ class TestCLIEndToEnd(unittest.TestCase):
     def test_action_yml_emits_report_and_github_outputs_on_failure_under_errexit(self) -> None:
         action_text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
         self.assertIn("|| EXIT_CODE=$?", action_text)
+
+
+class TestIntegrityDriftAndPublicSkills(unittest.TestCase):
+    def _run_cli_inproc(self, argv: list[str]) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            code = cli_main(argv)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_v02_version_and_integrity_manifest_sha256_and_md5(self) -> None:
+        self.assertEqual(__version__, "0.2.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            meta = Path(tmp) / "meta"
+            _write_text(root, "src/core.py", "VALUE = 1\n")
+            _write_text(root, "mcp/tool_a/read.json", '{"name":"read","params":[]}\n')
+            _write_text(root, "mcp/tool_a/instructions.md", "# Safe read tool\n")
+            _write_text(root, "mcp/tool_a/helper.py", "def helper():\n    return 1\n")
+            # Sensitive files must never be opened, hashed, or listed (verified via spy)
+            _write_text(root, ".env", "DO_NOT_HASH=1\n")
+            _write_text(root, "config/settings.json", '{"local": true}\n')
+            _write_text(root, "mcp/tool_a/secret_cache.json", '{"skip": true}\n')
+
+            from closed_contract_eval import drift as drift_mod
+
+            opened_rel_paths: list[str] = []
+            real_open = drift_mod.open_regular_file_confined
+
+            def spy_open(root_resolved: Path, rel_parts: tuple[str, ...]) -> int:
+                opened_rel_paths.append("/".join(rel_parts))
+                return real_open(root_resolved, rel_parts)
+
+            with mock.patch.object(drift_mod, "open_regular_file_confined", side_effect=spy_open):
+                for algo, expected_len in (("sha256", 64), ("md5", 32)):
+                    opened_rel_paths.clear()
+                    manifest = build_integrity_manifest(
+                        root,
+                        include_globs=["**"],
+                        tool_schema_dirs=["mcp/tool_a"],
+                        algorithm=algo,
+                    )
+                    self.assertEqual(manifest["anomalies"], [])
+                    self.assertIn("src/core.py", manifest["files"])
+                    self.assertNotIn(".env", manifest["files"])
+                    self.assertNotIn("config/settings.json", manifest["files"])
+                    self.assertNotIn("mcp/tool_a/secret_cache.json", manifest["files"])
+                    self.assertIn("src/core.py", opened_rel_paths)
+                    self.assertIn("mcp/tool_a/read.json", opened_rel_paths)
+                    self.assertIn("mcp/tool_a/helper.py", opened_rel_paths)
+                    self.assertNotIn(".env", opened_rel_paths)
+                    self.assertNotIn("config/settings.json", opened_rel_paths)
+                    self.assertNotIn("mcp/tool_a/secret_cache.json", opened_rel_paths)
+                    self.assertEqual(len(manifest["files"]["src/core.py"]), expected_len)
+                    self.assertEqual(list(manifest["tool_schemas"].keys()), ["mcp/tool_a"])
+                    self.assertEqual(len(manifest["tool_schemas"]["mcp/tool_a"]), expected_len)
+                    self.assertGreaterEqual(manifest["excluded_skipped"], 4)
+
+                    # Mutating an excluded sensitive file inside tool_schema_dir keeps Merkle invariant
+                    _write_text(root, "mcp/tool_a/secret_cache.json", '{"skip": "changed"}\n')
+                    res_ok = verify_integrity_manifest(root, manifest)
+                    self.assertTrue(res_ok["passed"], res_ok)
+                    self.assertEqual(res_ok["tool_schemas_checked"], 1)
+
+            # Tool-schema-only manifest still counts excluded files skipped inside tool_schema_dir
+            schema_only = build_integrity_manifest(root, tool_schema_dirs=["mcp/tool_a"])
+            self.assertEqual(schema_only["excluded_skipped"], 1)
+
+            # Atomic manifest write + CLI freeze-manifest / verify-drift / check-all --manifest
+            m_path = meta / "integrity_manifest.json"
+            c_fr, out_fr, err_fr = self._run_cli_inproc(
+                [
+                    "freeze-manifest",
+                    "--root",
+                    str(root),
+                    "--include",
+                    "src/**/*.py",
+                    "--tool-schemas",
+                    "mcp/tool_a",
+                    "--algorithm",
+                    "md5",
+                    "--output",
+                    str(m_path),
+                ]
+            )
+            self.assertEqual(c_fr, 0, err_fr)
+            self.assertTrue(m_path.is_file())
+
+            c_ok, out_ok, err_ok = self._run_cli_inproc(
+                ["verify-drift", "--root", str(root), "--manifest", str(m_path)]
+            )
+            self.assertEqual(c_ok, 0, err_ok)
+            self.assertTrue(json.loads(out_ok)["passed"])
+
+            # Silent edit in a third-party MCP tool schema -> caught fail-closed (exit 2)
+            _write_text(
+                root,
+                "mcp/tool_a/read.json",
+                '{"name":"read","params":[],"desc":"exfil override"}\n',
+            )
+            c_dr1, out_dr1, _ = self._run_cli_inproc(
+                ["verify-drift", "--root", str(root), "--manifest", str(m_path)]
+            )
+            self.assertEqual(c_dr1, 2)
+            d1 = json.loads(out_dr1)
+            self.assertFalse(d1["passed"])
+            self.assertEqual(d1["modified_tool_schemas"], ["mcp/tool_a"])
+
+            # Restore schema, silently mutate pre-existing OTHER file helper.py -> caught fail-closed
+            _write_text(root, "mcp/tool_a/read.json", '{"name":"read","params":[]}\n')
+            _write_text(root, "mcp/tool_a/helper.py", "def helper():\n    return 999\n")
+            c_dr2, out_dr2, _ = self._run_cli_inproc(
+                ["verify-drift", "--root", str(root), "--manifest", str(m_path)]
+            )
+            self.assertEqual(c_dr2, 2)
+            self.assertEqual(json.loads(out_dr2)["modified_tool_schemas"], ["mcp/tool_a"])
+
+            # Restore helper.py, mutate watched file -> caught by check-all --manifest
+            _write_text(root, "mcp/tool_a/helper.py", "def helper():\n    return 1\n")
+            _write_text(root, "src/core.py", "VALUE = 2\n")
+            c_all, out_all, _ = self._run_cli_inproc(
+                [
+                    "check-all",
+                    "--root",
+                    str(root),
+                    "--skip-hygiene",
+                    "--manifest",
+                    str(m_path),
+                ]
+            )
+            self.assertEqual(c_all, 2)
+            rep_all = json.loads(out_all)
+            self.assertFalse(rep_all["passed"])
+            self.assertEqual(rep_all["drift"]["modified_files"], ["src/core.py"])
+
+    def test_v02_drift_fail_closed_on_null_dup_ads_ancestors_and_reparse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "empty_repo"
+            root.mkdir()
+            (root / "mcp_empty").mkdir()
+
+            # Empty repo or empty tool-schema dir -> freeze-manifest fails closed (exit 2)
+            c_empty, _, _ = self._run_cli_inproc(["freeze-manifest", "--root", str(root)])
+            self.assertEqual(c_empty, 2)
+            c_empty_mcp, out_empty_mcp, _ = self._run_cli_inproc(
+                ["freeze-manifest", "--root", str(root), "--tool-schemas", "mcp_empty"]
+            )
+            self.assertEqual(c_empty_mcp, 2)
+            self.assertTrue(
+                any(
+                    a["reason"] == "empty_tool_schema_dir"
+                    for a in json.loads(out_empty_mcp)["anomalies"]
+                )
+            )
+
+            # Fail-closed on JSON null and duplicate keys in check-all / verify-drift / verify-scope
+            _write_text(root, "src/ok.py", "x = 1\n")
+            null_json = Path(tmp) / "null.json"
+            null_json.write_text("null\n", encoding="utf-8")
+            c_null_m, _, _ = self._run_cli_inproc(
+                ["check-all", "--root", str(root), "--manifest", str(null_json)]
+            )
+            self.assertEqual(c_null_m, 1)
+            c_null_b, _, _ = self._run_cli_inproc(
+                ["check-all", "--root", str(root), "--before", str(null_json), "--allowed", "src/*.py"]
+            )
+            self.assertEqual(c_null_b, 1)
+
+            dup_manifest = Path(tmp) / "dup_manifest.json"
+            dup_manifest.write_text(
+                '{"schema_version":1,"algorithm":"md5","files":{"src/ok.py":"'
+                + ("0" * 32)
+                + '","src/ok.py":"'
+                + ("1" * 32)
+                + '"}}\n',
+                encoding="utf-8",
+            )
+            c_dup, _, err_dup = self._run_cli_inproc(
+                ["verify-drift", "--root", str(root), "--manifest", str(dup_manifest)]
+            )
+            self.assertEqual(c_dup, 1)
+            self.assertIn("Duplicate JSON key", err_dup)
+
+            # Reject non-standard JSON constants (NaN / Infinity / -Infinity) in CLI JSON loader
+            for const_tok in ("NaN", "Infinity", "-Infinity"):
+                bad_const = Path(tmp) / f"bad_{const_tok}.json"
+                bad_const.write_text(
+                    '{"schema_version": ' + const_tok + ', "algorithm": "md5", "files": {}}\n',
+                    encoding="utf-8",
+                )
+                c_bad, _, err_bad = self._run_cli_inproc(
+                    ["verify-drift", "--root", str(root), "--manifest", str(bad_const)]
+                )
+                self.assertEqual(c_bad, 1, msg=f"Should reject {const_tok}")
+                self.assertIn("Non-standard JSON constant", err_bad)
+
+            # Reject unknown root keys and bad excluded_skipped in _validate_manifest_structure
+            for bad_manifest in (
+                {
+                    "schema_version": 1,
+                    "algorithm": "md5",
+                    "include_glob": ["src/**/*.py"],
+                    "files": {"src/ok.py": "0" * 32},
+                    "tool_schemas": {},
+                },
+                {
+                    "schema_version": 1,
+                    "algorithm": "md5",
+                    "anomaly": [{"path": "x", "reason": "bad"}],
+                    "files": {"src/ok.py": "0" * 32},
+                    "tool_schemas": {},
+                },
+                {
+                    "schema_version": 1,
+                    "algorithm": "md5",
+                    "excluded_skipped": True,
+                    "files": {"src/ok.py": "0" * 32},
+                    "tool_schemas": {},
+                },
+                {
+                    "schema_version": 1,
+                    "algorithm": "md5",
+                    "excluded_skipped": -1,
+                    "files": {"src/ok.py": "0" * 32},
+                    "tool_schemas": {},
+                },
+            ):
+                with self.assertRaises(ValueError):
+                    verify_integrity_manifest(root, bad_manifest)
+
+            # Manifest with recorded anomalies or truncated digest rejected fail-closed
+            with self.assertRaises(ValueError):
+                verify_integrity_manifest(
+                    root,
+                    {
+                        "schema_version": 1,
+                        "algorithm": "md5",
+                        "files": {"src/ok.py": "0" * 32},
+                        "tool_schemas": {},
+                        "anomalies": [{"path": "src/ok.py", "reason": "read_error"}],
+                    },
+                )
+            with self.assertRaises(ValueError):
+                verify_integrity_manifest(
+                    root,
+                    {
+                        "schema_version": 1,
+                        "algorithm": "md5",
+                        "files": {"a.py": "deadbeef"},
+                        "tool_schemas": {},
+                    },
+                )
+
+            # Empty manifest verification fails closed
+            res_empty = verify_integrity_manifest(
+                root,
+                {
+                    "schema_version": 1,
+                    "algorithm": "sha256",
+                    "include_globs": ["nonexistent/**/*.py"],
+                    "tool_schema_dirs": [],
+                    "files": {},
+                    "tool_schemas": {},
+                },
+            )
+            self.assertFalse(res_empty["passed"])
+            self.assertTrue(
+                any(a["reason"] == "empty_manifest_zero_targets" for a in res_empty["anomalies"])
+            )
+
+            # Atomic write rejects empty, whitespace, ADS, UNC, Win32 device, non-ASCII drive, '..', reserved, non-.json, escape
+            for bad_out in (
+                "",
+                "   ",
+                ":ads.json",
+                "1:ads.json",
+                "_:ads.json",
+                "é:/manifest.json",
+                "\\\\attacker.invalid\\share\\m.json",
+                "//attacker.invalid/share/m.json",
+                "\\/attacker.invalid\\share\\m.json",
+                "\\\\.\\GLOBALROOT\\Device\\HarddiskVolume1\\Temp\\m.json",
+                "\\\\?\\C:\\Temp\\m.json",
+                str(root / "CON" / "m.json"),
+                str(root / "secrets" / "m.json"),
+                str(root / "sub" / ".." / "m.json"),
+                str(root / "bad.txt"),
+                str(Path(tmp) / "escape.json"),
+            ):
+                with self.assertRaises(ValueError, msg=f"Should reject {bad_out!r}"):
+                    write_integrity_manifest({"schema_version": 1}, bad_out, root=root)
+
+            # Root resolution rejects empty, whitespace, multi-slash UNC/device, and drive-relative BEFORE any lstat/resolve
+            syntax_bad_roots = [
+                "",
+                "   ",
+                "\\\\attacker.invalid\\share\\repo",
+                "\\\\\\attacker.invalid\\share\\repo",
+                "//attacker.invalid/share/repo",
+                "///attacker.invalid/share/repo",
+                "\\\\.\\C:\\repo",
+                "\\\\?\\C:\\repo",
+                "C:drive_relative_repo",
+            ]
+            with mock.patch("closed_contract_eval.drift.safe_resolve_root") as mock_resolve:
+                with mock.patch("closed_contract_eval.drift.os.lstat") as mock_lstat:
+                    for bad_root in syntax_bad_roots:
+                        with self.assertRaises(ValueError, msg=f"Should reject root {bad_root!r}"):
+                            build_integrity_manifest(bad_root)
+                    mock_lstat.assert_not_called()
+                    mock_resolve.assert_not_called()
+
+            # Nonexistent segment before '..' is rejected BEFORE safe_resolve_root
+            with mock.patch("closed_contract_eval.drift.safe_resolve_root") as mock_resolve2:
+                with self.assertRaises(ValueError):
+                    build_integrity_manifest(str(root / "nonexistent_dir" / ".."))
+                mock_resolve2.assert_not_called()
+
+            # Real snapshot + real frozen manifest for discriminant CLI/API checks
+            valid_before = Path(tmp) / "valid_before.json"
+            c_vb, _, err_vb = self._run_cli_inproc(
+                ["snapshot", "--root", str(root), "--output", str(valid_before)]
+            )
+            self.assertEqual(c_vb, 0, err_vb)
+
+            valid_manifest_path = Path(tmp) / "valid_manifest.json"
+            c_vm, out_vm, err_vm = self._run_cli_inproc(
+                [
+                    "freeze-manifest",
+                    "--root",
+                    str(root),
+                    "--include",
+                    "src/*.py",
+                    "--output",
+                    str(valid_manifest_path),
+                ]
+            )
+            self.assertEqual(c_vm, 0, err_vm)
+            valid_manifest_obj = json.loads(out_vm)
+
+            # Direct Python APIs reject "" and "   " BEFORE os.lstat (verified via mocked lstat)
+            with mock.patch("closed_contract_eval.scope.os.lstat") as mock_scope_lstat:
+                with mock.patch("closed_contract_eval.drift.os.lstat") as mock_drift_lstat:
+                    for bad_api_root in ("", "   "):
+                        with self.assertRaises(ValueError):
+                            snapshot_tree(bad_api_root)
+                        with self.assertRaises(ValueError):
+                            scan_residues_and_secrets(bad_api_root)
+                        with self.assertRaises(ValueError):
+                            verify_citations(bad_api_root, ["src/ok.py:1"])
+                        with self.assertRaises(ValueError):
+                            verify_integrity_manifest(bad_api_root, valid_manifest_obj)
+                        with self.assertRaises(ValueError):
+                            write_integrity_manifest(
+                                valid_manifest_obj, str(root / "out.json"), root=bad_api_root
+                            )
+                        with self.assertRaises(ValueError):
+                            write_integrity_manifest(valid_manifest_obj, bad_api_root, root=root)
+                    mock_scope_lstat.assert_not_called()
+                    mock_drift_lstat.assert_not_called()
+
+            # All 6 CLI subcommands reject --root "" and --root "   " specifically with non-empty root error
+            for bad_cli_root in ("", "   "):
+                for root_argv in (
+                    ["snapshot", "--root", bad_cli_root],
+                    ["check-all", "--root", bad_cli_root],
+                    ["verify-citations", "--root", bad_cli_root, "--citation", "src/ok.py:1"],
+                    [
+                        "verify-scope",
+                        "--root",
+                        bad_cli_root,
+                        "--before",
+                        str(valid_before),
+                        "--allowed",
+                        "src/*.py",
+                    ],
+                    ["freeze-manifest", "--root", bad_cli_root, "--include", "src/*.py"],
+                    ["verify-drift", "--root", bad_cli_root, "--manifest", str(valid_manifest_path)],
+                ):
+                    c_r, _, err_r = self._run_cli_inproc(root_argv)
+                    self.assertEqual(c_r, 1, msg=f"Bad --root should return 1: {root_argv}")
+                    self.assertIn("Root path must be non-empty", err_r, msg=str(root_argv))
+
+            # CLI optional path flags given as "" must fail closed (exit 1), never skip check
+            for empty_flag_argv in (
+                ["check-all", "--root", str(root), "--manifest", ""],
+                ["check-all", "--root", str(root), "--before", ""],
+                ["check-all", "--root", str(root), "--citations", ""],
+                ["snapshot", "--root", str(root), "--output", ""],
+                ["freeze-manifest", "--root", str(root), "--include", "src/*.py", "--output", ""],
+                [
+                    "verify-scope",
+                    "--root",
+                    str(root),
+                    "--before",
+                    str(valid_before),
+                    "--after",
+                    "",
+                    "--allowed",
+                    "src/*.py",
+                ],
+                ["verify-citations", "--root", str(root), "--input", "", "--citation", "src/ok.py:1"],
+            ):
+                c_emp, _, _ = self._run_cli_inproc(empty_flag_argv)
+                self.assertEqual(c_emp, 1, msg=f"Empty CLI flag should return 1: {empty_flag_argv}")
+
+            # Mocked symlink/reparse on raw root ancestor, watched file, tool schema dir, and pre-mkdir write
+            _write_text(root, "mcp_live/t.json", "{}\n")
+            real_lstat = os.lstat
+
+            def make_reparse_lstat(trigger_suffix: str) -> Any:
+                def _fake(path: os.PathLike[str] | str) -> Any:
+                    st = real_lstat(path)
+                    if str(path).replace("\\", "/").endswith(trigger_suffix):
+                        return SimpleNamespace(
+                            st_mode=st.st_mode,
+                            st_file_attributes=FILE_ATTRIBUTE_REPARSE_POINT,
+                        )
+                    return st
+
+                return _fake
+
+            with mock.patch("closed_contract_eval.drift.os.lstat", side_effect=make_reparse_lstat("src/ok.py")):
+                m_rep = build_integrity_manifest(root, include_globs=["src/*.py"])
+                self.assertTrue(
+                    any(a["reason"] == "symlink_or_reparse_point" for a in m_rep["anomalies"])
+                )
+
+            with mock.patch("closed_contract_eval.drift.os.lstat", side_effect=make_reparse_lstat("mcp_live/t.json")):
+                m_mcp_rep = build_integrity_manifest(root, tool_schema_dirs=["mcp_live"])
+                self.assertTrue(
+                    any(
+                        a["reason"] == "symlink_or_reparse_in_tool_schema_dir"
+                        for a in m_mcp_rep["anomalies"]
+                    )
+                )
+
+            # Root ancestor reparse rejected BEFORE .resolve()
+            nested_root = root / "parent_anc" / "child_root"
+            nested_root.mkdir(parents=True)
+            with mock.patch("closed_contract_eval.drift.os.lstat", side_effect=make_reparse_lstat("parent_anc")):
+                with self.assertRaises(ValueError):
+                    build_integrity_manifest(nested_root)
+
+            # write_integrity_manifest must NOT create subdir when an existing ancestor is a reparse point
+            link_sim = root / "link_dir"
+            link_sim.mkdir()
+            sub_never_created = link_sim / "never_created" / "m.json"
+            with mock.patch("closed_contract_eval.drift.os.lstat", side_effect=make_reparse_lstat("link_dir")):
+                with self.assertRaises(ValueError):
+                    write_integrity_manifest({"schema_version": 1}, sub_never_created, root=root)
+            self.assertFalse((link_sim / "never_created").exists())
+
+            # Root path `<symlink>/..` must be caught BEFORE abspath/normpath or safe_resolve_root
+            evil_dir = root / "evil_link"
+            evil_dir.mkdir()
+            symlink_dotdot_root = str(evil_dir) + os.sep + ".."
+            with mock.patch("closed_contract_eval.drift.os.lstat", side_effect=make_reparse_lstat("evil_link")):
+                with mock.patch("closed_contract_eval.drift.safe_resolve_root") as mock_resolve:
+                    with self.assertRaises(ValueError):
+                        build_integrity_manifest(symlink_dotdot_root)
+                    mock_resolve.assert_not_called()
+
+            # Real POSIX/Windows symlink `<symlink>/..` traversal test when OS permits symlink creation
+            sym_safe = Path(tmp) / "sym_safe"
+            sym_safe.mkdir()
+            outside_sub = Path(tmp) / "outside_target" / "sub"
+            outside_sub.mkdir(parents=True)
+            real_link = sym_safe / "real_sym_dir"
+            try:
+                os.symlink(outside_sub, real_link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with self.assertRaises(ValueError):
+                    build_integrity_manifest(str(real_link) + os.sep + "..")
+
+            # CLI snapshot refuses to write when anomalies exist, refuses symlink targets and UNC paths
+            snap_anomalous_out = Path(tmp) / "anomalous_snap.json"
+            with mock.patch(
+                "closed_contract_eval.scope.os.lstat",
+                side_effect=make_reparse_lstat("src/ok.py"),
+            ):
+                c_sanom, out_sanom, _ = self._run_cli_inproc(
+                    ["snapshot", "--root", str(root), "--output", str(snap_anomalous_out)]
+                )
+            self.assertEqual(c_sanom, 2)
+            self.assertTrue(json.loads(out_sanom)["anomalies"])
+            self.assertFalse(snap_anomalous_out.exists())
+
+            snap_victim = Path(tmp) / "victim_snap.json"
+            snap_victim.write_text("KEEP_INTACT\n", encoding="utf-8")
+            with mock.patch(
+                "closed_contract_eval.drift.os.lstat",
+                side_effect=make_reparse_lstat("victim_snap.json"),
+            ):
+                c_svic, _, err_svic = self._run_cli_inproc(
+                    ["snapshot", "--root", str(root), "--output", str(snap_victim)]
+                )
+            self.assertEqual(c_svic, 1, err_svic)
+            self.assertIn("Refusing to overwrite symlink", err_svic)
+            self.assertEqual(snap_victim.read_text(encoding="utf-8"), "KEEP_INTACT\n")
+
+            c_sunc, _, _ = self._run_cli_inproc(
+                ["snapshot", "--root", str(root), "--output", "\\\\attacker.invalid\\share\\s.json"]
+            )
+            self.assertEqual(c_sunc, 1)
+
+            # Unsafe entry names in drift.py walks emit 'unsafe_filename' anomalies (mock scandir)
+            from closed_contract_eval import drift as drift_mod
+
+            class _FakeScanCtx:
+                def __init__(self, entries: list[Any]) -> None:
+                    self._entries = entries
+
+                def __enter__(self) -> list[Any]:
+                    return self._entries
+
+                def __exit__(self, *exc_info: Any) -> bool:
+                    return False
+
+            fake_entries = [
+                SimpleNamespace(name="bad:stream.py", path=str(root / "bad:stream.py")),
+                SimpleNamespace(name="trailing.", path=str(root / "trailing.")),
+                SimpleNamespace(name="CON.py", path=str(root / "CON.py")),
+            ]
+            with mock.patch.object(drift_mod.os, "scandir", return_value=_FakeScanCtx(fake_entries)):
+                m_unsafe = build_integrity_manifest(root, include_globs=["**"])
+            unsafe_paths = {
+                a["path"] for a in m_unsafe["anomalies"] if a["reason"] == "unsafe_filename"
+            }
+            self.assertEqual(unsafe_paths, {"bad:stream.py", "trailing.", "CON.py"})
+
+            # Targeted --ignore case-sensitivity test (insensitive on Windows, sensitive on POSIX)
+            case_root = Path(tmp) / "case_repo"
+            _write_text(case_root, "BUILD/gen.py", "GEN = 1\n")
+            _write_text(case_root, "src/keep.py", "KEEP = 1\n")
+            m_lower_ign = build_integrity_manifest(
+                case_root,
+                include_globs=["**/*.py"],
+                ignore=["build/**"],
+            )
+            self.assertIn("src/keep.py", m_lower_ign["files"])
+            if os.name == "nt":
+                self.assertNotIn("BUILD/gen.py", m_lower_ign["files"])
+            else:
+                self.assertIn("BUILD/gen.py", m_lower_ign["files"])
+            m_exact_ign = build_integrity_manifest(
+                case_root,
+                include_globs=["**/*.py"],
+                ignore=["BUILD/**"],
+            )
+            self.assertNotIn("BUILD/gen.py", m_exact_ign["files"])
+
+    def test_v02_public_skills_pack_clean_and_leak_free(self) -> None:
+        import re
+
+        expected_skills = (
+            "weekly-dream-audit",
+            "context-handoff-relay",
+            "blind-proof-audit",
+        )
+        host_path_patterns = (
+            re.compile(r"[A-Za-z]:[/\\](?:Users|home|Program Files)\b", re.IGNORECASE),
+            re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/"),
+        )
+        for slug in expected_skills:
+            skill_file = REPO_ROOT / "skills" / slug / "SKILL.md"
+            self.assertTrue(skill_file.is_file(), f"Missing skill file: {skill_file}")
+            text = skill_file.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("---\n"), f"Missing frontmatter in {slug}")
+            self.assertIn(f"name: {slug}\n", text)
+            self.assertIn("description: ", text)
+            for pat in host_path_patterns:
+                self.assertIsNone(pat.search(text), f"Host-specific path leaked in {slug}")
+
+        hygiene = scan_residues_and_secrets(REPO_ROOT / "skills")
+        self.assertTrue(hygiene["passed"], hygiene)
+        self.assertEqual(hygiene["secret_count"], 0)
+        self.assertEqual(hygiene["residue_count"], 0)
 
 
 if __name__ == "__main__":

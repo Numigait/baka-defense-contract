@@ -1,16 +1,17 @@
 # closed-contract-eval
 
-Zero-dependency, fail-closed mechanical verifier for AI coding agent outputs: **closed-contract file scope**, **anti-hallucination review citations**, and **repository residue/secret hygiene**.
+Zero-dependency, fail-closed mechanical verifier for AI coding agent outputs: **closed-contract file scope**, **anti-hallucination review citations**, **repository residue/secret hygiene**, and **file & third-party tool-schema drift detection**.
 
 ## Why?
 
-When AI coding agents open Pull Requests or write automated code reviews, three silent failure modes recur:
+When AI coding agents open Pull Requests or write automated code reviews, four silent failure modes recur:
 
 1. **Scope drift**: editing, creating, or deleting files outside the assigned contract, or claiming a pre-existing file was modified when its bytes never changed.
 2. **Hallucinated citations**: referencing nonexistent paths, out-of-bounds or inverted line ranges, or paraphrased code snippets presented as verbatim quotes.
 3. **Artifact & secret leakage**: leaving behind bytecode caches (`__pycache__`, `*.pyc`, `.DS_Store`), symlinks/junctions, or hardcoded credentials.
+4. **Silent integrity & tool-schema drift**: mutating watched files or third-party MCP/tool schemas between runs without triggering review.
 
-`closed-contract-eval` catches all three mechanically using deterministic SHA-256 tree snapshots, strict path/line/excerpt verification, and linear-time hygiene scans—running completely offline on the Python 3.10+ standard library under `python -I -S -B -X utf8`.
+`closed-contract-eval` catches all four mechanically using deterministic SHA-256/MD5 tree & Merkle snapshots, strict path/line/excerpt verification, and linear-time hygiene scans—running completely offline on the Python 3.10+ standard library under `python -I -S -B -X utf8`.
 
 ## Key Properties
 
@@ -19,7 +20,7 @@ When AI coding agents open Pull Requests or write automated code reviews, three 
 - **Fail-closed path security**: blocks `..` traversal, absolute/drive paths, NTFS colon streams, C0 control characters, Windows reserved device names (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), symlinks, and Windows reparse points (`0x400`).
 - **Deterministic JSON output** with strict exit codes:
   - `0` — PASS
-  - `2` — FAIL (contract violation, hallucinated citation, residue, or secret detected)
+  - `2` — FAIL (contract violation, hallucinated citation, residue, secret, or integrity/tool-schema drift detected)
   - `1` — usage or unreadable input error
 
 ## Installation
@@ -81,17 +82,46 @@ closed-contract-eval check-all \
   --require-citations
 ```
 
-When `--before` and `--contract` are omitted, `check-all` runs the residue/secret hygiene scan (plus optional citation checks).
+When `--before` and `--contract` are omitted, `check-all` runs the residue/secret hygiene scan (plus optional citation and `--manifest` integrity/tool-schema drift checks).
+
+### 5. Freeze and verify file & third-party tool-schema integrity (`v0.2.0`)
+
+Detect silent edits to watched files or third-party MCP/tool schema directories (Merkle hashes over `.json`, `.md`, `.yaml`, `.yml` plus unexpected non-schema files), while automatically skipping sensitive files (`.env`, `*secret*`, `*token*`, `*credential*`, `settings.json`, `mcp_config.json`):
+
+```bash
+closed-contract-eval freeze-manifest \
+  --root . \
+  --include "src/**/*.py" \
+  --tool-schemas "schemas/mcp_tools" \
+  --algorithm sha256 \
+  --output /tmp/integrity_manifest.json
+
+closed-contract-eval verify-drift \
+  --root . \
+  --manifest /tmp/integrity_manifest.json
+```
+
+`--algorithm md5` is also supported when 32-hex manifests are required, and `check-all --manifest /tmp/integrity_manifest.json` combines drift verification with scope, citation, and hygiene checks.
+
+## Included Public Agent Method Skills (`skills/`)
+
+Generic, tool-agnostic workflow protocols (zero secrets, zero local host paths) included under `skills/`:
+
+- [`skills/weekly-dream-audit/SKILL.md`](skills/weekly-dream-audit/SKILL.md): read-only weekly consolidation and hygiene audit pattern (`0/1/2/3` exit-code contract, live-workload guard, human-reviewed draft output).
+- [`skills/context-handoff-relay/SKILL.md`](skills/context-handoff-relay/SKILL.md): factual 5-block session handoff protocol triggered on `/handoff` or silently at `40%`, `60%`, and `80%` context utilization.
+- [`skills/blind-proof-audit/SKILL.md`](skills/blind-proof-audit/SKILL.md): blind adversarial review protocol with third-party tool/package intake gate, non-diluted severity grading, and mandatory Attack-Class Coverage Log.
 
 ## Python API
 
 ```python
 from closed_contract_eval import (
+    build_integrity_manifest,
     evaluate_contract,
     scan_residues_and_secrets,
     snapshot_tree,
     verify_citations,
     verify_closed_scope,
+    verify_integrity_manifest,
 )
 
 before = snapshot_tree(".")
@@ -130,7 +160,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Verify PR hygiene and review citations
-        uses: Numigait/closed-contract-eval@v0.1.0
+        uses: Numigait/closed-contract-eval@v0.2.0
         with:
           root: "."
           citations: "examples/citations.example.json"
