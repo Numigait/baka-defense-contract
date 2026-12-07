@@ -1,0 +1,133 @@
+name: "Closed Contract Eval"
+description: "Mechanically verify closed-contract scope, review citations, and residue/secret hygiene on Pull Requests."
+author: "Numigait"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  root:
+    description: "Target directory to evaluate."
+    required: false
+    default: "."
+  contract:
+    description: "Optional path to a JSON contract file (allowed_globs, forbidden_globs, declared_modified)."
+    required: false
+    default: ""
+  before-snapshot:
+    description: "Optional path to a pre-change SHA-256 snapshot JSON file."
+    required: false
+    default: ""
+  after-snapshot:
+    description: "Optional path to a post-change SHA-256 snapshot JSON file (defaults to live snapshot of root)."
+    required: false
+    default: ""
+  citations:
+    description: "Optional path to a JSON or Markdown/text review citations file."
+    required: false
+    default: ""
+  citations-format:
+    description: "Format for the citations input file: auto, json, or text."
+    required: false
+    default: "auto"
+  require-citations:
+    description: "Fail if zero citations are present ('true' or 'false')."
+    required: false
+    default: "false"
+  skip-hygiene:
+    description: "Skip residue and secret hygiene scanning ('true' or 'false')."
+    required: false
+    default: "false"
+  python-version:
+    description: "Python 3.10+ version to set up."
+    required: false
+    default: "3.11"
+
+outputs:
+  passed:
+    description: "Whether all executed checks passed ('true' or 'false')."
+    value: ${{ steps.eval.outputs.passed }}
+  exit-code:
+    description: "CLI exit code (0 = PASS, 2 = FAIL, 1 = usage/input error)."
+    value: ${{ steps.eval.outputs.exit_code }}
+  report-path:
+    description: "Path to the deterministic JSON evaluation report."
+    value: ${{ steps.eval.outputs.report_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Evaluate closed contract
+      id: eval
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+        INPUT_ROOT: ${{ inputs.root }}
+        INPUT_CONTRACT: ${{ inputs.contract }}
+        INPUT_BEFORE_SNAPSHOT: ${{ inputs.before-snapshot }}
+        INPUT_AFTER_SNAPSHOT: ${{ inputs.after-snapshot }}
+        INPUT_CITATIONS: ${{ inputs.citations }}
+        INPUT_CITATIONS_FORMAT: ${{ inputs.citations-format }}
+        INPUT_REQUIRE_CITATIONS: ${{ inputs.require-citations }}
+        INPUT_SKIP_HYGIENE: ${{ inputs.skip-hygiene }}
+      run: |
+        set -uo pipefail
+
+        normalize_bool() {
+          local name="$1"
+          local val
+          val="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$val" != "true" && "$val" != "false" ]]; then
+            echo "error: input '${name}' must be 'true' or 'false', got '$2'" >&2
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "exit_code=1" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          printf '%s' "$val"
+        }
+
+        REQ_CIT="$(normalize_bool "require-citations" "$INPUT_REQUIRE_CITATIONS")" || exit 1
+        SKIP_HYG="$(normalize_bool "skip-hygiene" "$INPUT_SKIP_HYGIENE")" || exit 1
+
+        ARGS=("check-all" "--root=$INPUT_ROOT")
+        if [[ -n "$INPUT_CONTRACT" ]]; then
+          ARGS+=("--contract=$INPUT_CONTRACT")
+        fi
+        if [[ -n "$INPUT_BEFORE_SNAPSHOT" ]]; then
+          ARGS+=("--before=$INPUT_BEFORE_SNAPSHOT")
+        fi
+        if [[ -n "$INPUT_AFTER_SNAPSHOT" ]]; then
+          ARGS+=("--after=$INPUT_AFTER_SNAPSHOT")
+        fi
+        if [[ -n "$INPUT_CITATIONS" ]]; then
+          ARGS+=("--citations=$INPUT_CITATIONS" "--citations-format=$INPUT_CITATIONS_FORMAT")
+        fi
+        if [[ "$REQ_CIT" == "true" ]]; then
+          ARGS+=("--require-citations")
+        fi
+        if [[ "$SKIP_HYG" == "true" ]]; then
+          ARGS+=("--skip-hygiene")
+        fi
+
+        REPORT_PATH="$(mktemp "${RUNNER_TEMP_DIR}/closed-contract-eval-report-XXXXXX.json" 2>/dev/null || mktemp "${RUNNER_TEMP_DIR}/closed-contract-eval-report-XXXXXX")" || exit 1
+        CLI_PATH="${ACTION_PATH}/src/closed_contract_eval/cli.py"
+
+        EXIT_CODE=0
+        python -I -S -B -X utf8 "$CLI_PATH" "${ARGS[@]}" > "$REPORT_PATH" || EXIT_CODE=$?
+        cat "$REPORT_PATH"
+
+        if [[ $EXIT_CODE -eq 0 ]]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+        echo "report_path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+        exit "$EXIT_CODE"

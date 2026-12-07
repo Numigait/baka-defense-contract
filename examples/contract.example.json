@@ -1,0 +1,19 @@
+{
+  "allowed_globs": [
+    "src/app/*.py",
+    "tests/test_app.py"
+  ],
+  "forbidden_globs": [
+    ".github/workflows/**",
+    "**/*.env",
+    "secrets/**"
+  ],
+  "declared_modified": [
+    "src/app/calculator.py"
+  ],
+  "allow_deletions": false,
+  "ignore": [
+    ".git",
+    ".git/**"
+  ]
+}

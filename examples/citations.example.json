@@ -1,0 +1,14 @@
+{
+  "citations": [
+    {
+      "path": "examples/contract.example.json",
+      "lines": "2-5",
+      "excerpt": "  \"allowed_globs\": [\n    \"src/app/*.py\",\n    \"tests/test_app.py\"\n  ],"
+    },
+    {
+      "path": "pyproject.toml",
+      "lines": "6-7",
+      "excerpt": "name = \"closed-contract-eval\"\nversion = \"0.1.0\""
+    }
+  ]
+}
