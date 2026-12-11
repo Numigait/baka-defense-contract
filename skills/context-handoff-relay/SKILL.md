@@ -27,5 +27,5 @@ Keep the checkpoint short, scannable, and strictly factual:
 
 - **Zero secrets**: never write API keys, tokens, passwords, account identifiers, or private personal endpoints into the handoff file.
 - **Zero fabricated verification**: never write "tests passing" or "audit complete" without an executed tool result proving it; otherwise mark the item `Unverified`.
-- **Overwrite in place, archive durably if needed**: update `HANDOFF_LATEST.md` in the active session workspace; copy to a persistent project folder (`loops/<slug>/PLAN.md`) when work spans beyond session retention windows.
+- **Overwrite in place, archive durably if needed**: update `HANDOFF_LATEST.md` in the active session workspace; copy to a persistent project folder (for example `docs/handoffs/<task-slug>.md`) when work spans beyond session retention windows.
 - **Silent updates stay invisible**: refresh the checkpoint before sending the final reply so the user always sees their actual answer last.

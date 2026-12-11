@@ -15,7 +15,7 @@ from closed_contract_eval.drift import (
 from closed_contract_eval.hygiene import scan_residues_and_secrets
 from closed_contract_eval.scope import snapshot_tree, verify_closed_scope
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "ContractReport",

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "closed-contract-eval"
-version = "0.2.0"
+version = "0.2.1"
 description = "Mechanical closed-contract scope verifier, anti-hallucination citation checker, repository hygiene scanner, and file/tool-schema drift detector for AI coding agents."
 readme = "README.md"
 license = {text = "MIT"}
@@ -24,6 +24,11 @@ classifiers = [
     "Topic :: Software Development :: Testing",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Numigait/baka-defense-contract"
+Repository = "https://github.com/Numigait/baka-defense-contract"
+Issues = "https://github.com/Numigait/baka-defense-contract/issues"
 
 [project.scripts]
 closed-contract-eval = "closed_contract_eval.cli:main"

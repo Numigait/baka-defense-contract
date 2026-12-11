@@ -84,7 +84,7 @@ closed-contract-eval check-all \
 
 When `--before` and `--contract` are omitted, `check-all` runs the residue/secret hygiene scan (plus optional citation and `--manifest` integrity/tool-schema drift checks).
 
-### 5. Freeze and verify file & third-party tool-schema integrity (`v0.2.0`)
+### 5. Freeze and verify file & third-party tool-schema integrity (`v0.2.x`)
 
 Detect silent edits to watched files or third-party MCP/tool schema directories (Merkle hashes over `.json`, `.md`, `.yaml`, `.yml` plus unexpected non-schema files), while automatically skipping sensitive files (`.env`, `*secret*`, `*token*`, `*credential*`, `settings.json`, `mcp_config.json`):
 
@@ -107,7 +107,7 @@ closed-contract-eval verify-drift \
 
 Generic, tool-agnostic workflow protocols (zero secrets, zero local host paths) included under `skills/`:
 
-- [`skills/weekly-dream-audit/SKILL.md`](skills/weekly-dream-audit/SKILL.md): read-only weekly consolidation and hygiene audit pattern (`0/1/2/3` exit-code contract, live-workload guard, human-reviewed draft output).
+- [`skills/weekly-dream-audit/SKILL.md`](skills/weekly-dream-audit/SKILL.md): read-only weekly consolidation and hygiene audit pattern (standalone `0/1/2/3` scheduled-routine convention, distinct from this CLI's `0/2/1` exit codes, with live-workload guard and human-reviewed draft output).
 - [`skills/context-handoff-relay/SKILL.md`](skills/context-handoff-relay/SKILL.md): factual 5-block session handoff protocol triggered on `/handoff` or silently at `40%`, `60%`, and `80%` context utilization.
 - [`skills/blind-proof-audit/SKILL.md`](skills/blind-proof-audit/SKILL.md): blind adversarial review protocol with third-party tool/package intake gate, non-diluted severity grading, and mandatory Attack-Class Coverage Log.
 
@@ -157,17 +157,17 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify PR hygiene and review citations
-        uses: Numigait/closed-contract-eval@v0.2.0
+        uses: Numigait/baka-defense-contract@main # Pin to a full 40-hex commit SHA in production
         with:
           root: "."
           citations: "examples/citations.example.json"
           require-citations: "true"
 ```
 
-To also enforce file-scope contracts in CI, pass `contract` together with `before-snapshot` (and optionally `after-snapshot`).
+To also enforce file-scope or integrity-drift contracts in CI, pass `contract` with `before-snapshot` (and optionally `after-snapshot`) and/or `manifest`.
 
 ## Honest Limitations
 

@@ -1021,7 +1021,7 @@ class TestIntegrityDriftAndPublicSkills(unittest.TestCase):
         return code, out_buf.getvalue(), err_buf.getvalue()
 
     def test_v02_version_and_integrity_manifest_sha256_and_md5(self) -> None:
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.2.1")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             meta = Path(tmp) / "meta"
@@ -1590,6 +1590,122 @@ class TestIntegrityDriftAndPublicSkills(unittest.TestCase):
         self.assertTrue(hygiene["passed"], hygiene)
         self.assertEqual(hygiene["secret_count"], 0)
         self.assertEqual(hygiene["residue_count"], 0)
+
+        handoff_text = (REPO_ROOT / "skills" / "context-handoff-relay" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("loops/<slug>/PLAN.md", handoff_text)
+
+    def test_v021_cli_input_confinement_and_action_hardening(self) -> None:
+        import re
+        from closed_contract_eval import cli as cli_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            _write_text(root, "src/ok.py", "X = 1\n")
+            good_cit = Path(tmp) / "cit.json"
+            good_cit.write_text('{"citations": []}\n', encoding="utf-8")
+            good_txt = Path(tmp) / "cit.md"
+            good_txt.write_text("See `src/ok.py:1`.\n", encoding="utf-8")
+            big_file = Path(tmp) / "oversized.json"
+            big_file.write_text("{" + " " * 128 + "}", encoding="utf-8")
+
+            # 1. Symlink / reparse point rejected for both JSON and text CLI inputs
+            real_lstat = os.lstat
+
+            def make_reparse_for(name: str) -> Any:
+                def _fake_lstat(p: Any, *args: Any, **kwargs: Any) -> Any:
+                    st = real_lstat(p, *args, **kwargs)
+                    if Path(os.fspath(p)).name == name:
+                        return SimpleNamespace(
+                            st_mode=st.st_mode,
+                            st_file_attributes=FILE_ATTRIBUTE_REPARSE_POINT,
+                        )
+                    return st
+
+                return _fake_lstat
+
+            with mock.patch("closed_contract_eval.cli.os.lstat", side_effect=make_reparse_for("cit.json")):
+                with mock.patch("closed_contract_eval.drift.os.lstat", side_effect=make_reparse_for("cit.json")):
+                    c1, _, e1 = self._run_cli_inproc(
+                        ["verify-citations", "--root", str(root), "--input", str(good_cit)]
+                    )
+            self.assertEqual(c1, 1)
+            self.assertIn("symlink or reparse", e1.lower())
+
+            with mock.patch("closed_contract_eval.cli.os.lstat", side_effect=make_reparse_for("cit.md")):
+                with mock.patch("closed_contract_eval.drift.os.lstat", side_effect=make_reparse_for("cit.md")):
+                    c2, _, e2 = self._run_cli_inproc(
+                        ["verify-citations", "--root", str(root), "--input", str(good_txt), "--format", "text"]
+                    )
+            self.assertEqual(c2, 1)
+            self.assertIn("symlink or reparse", e2.lower())
+
+            # 2. Directory (non-regular file) rejected
+            c_dir, _, e_dir = self._run_cli_inproc(
+                ["verify-citations", "--root", str(root), "--input", str(root), "--format", "text"]
+            )
+            self.assertEqual(c_dir, 1)
+            self.assertIn("non-regular", e_dir.lower())
+
+            # 3. UNC path and Windows reserved device names rejected
+            c_unc, _, _ = self._run_cli_inproc(
+                ["verify-citations", "--root", str(root), "--input", "\\\\attacker.invalid\\share\\c.json"]
+            )
+            self.assertEqual(c_unc, 1)
+
+            c_dev, _, e_dev = self._run_cli_inproc(
+                ["verify-citations", "--root", str(root), "--input", str(Path(tmp) / "CON.json")]
+            )
+            self.assertEqual(c_dev, 1)
+            self.assertIn("reserved", e_dev.lower())
+
+            # 4. Oversized CLI input rejected fail-closed
+            with mock.patch.object(cli_mod, "_MAX_CLI_INPUT_BYTES", 64):
+                c_big, _, e_big = self._run_cli_inproc(
+                    ["verify-citations", "--root", str(root), "--input", str(big_file)]
+                )
+            self.assertEqual(c_big, 1)
+            self.assertIn("maximum allowed size", e_big.lower())
+
+            # 5. TOCTOU swap rejected fail-closed
+            with mock.patch("closed_contract_eval.cli.os.path.samestat", return_value=False):
+                c_swap, _, e_swap = self._run_cli_inproc(
+                    ["verify-citations", "--root", str(root), "--input", str(good_cit)]
+                )
+            self.assertEqual(c_swap, 1)
+            self.assertIn("swap", e_swap.lower())
+
+            # 6. Real symlink test when OS permits symlink creation
+            sym_cit = Path(tmp) / "sym_cit.json"
+            try:
+                os.symlink(good_cit, sym_cit)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                c_sym, _, _ = self._run_cli_inproc(
+                    ["verify-citations", "--root", str(root), "--input", str(sym_cit)]
+                )
+                self.assertEqual(c_sym, 1)
+
+        # 7. Repository self-citations and action/CI SHA pinning verified
+        c_self, out_self, err_self = self._run_cli_inproc(
+            [
+                "check-all",
+                "--root",
+                str(REPO_ROOT),
+                "--citations",
+                str(REPO_ROOT / "examples" / "citations.example.json"),
+                "--require-citations",
+            ]
+        )
+        self.assertEqual(c_self, 0, f"stdout={out_self}\nstderr={err_self}")
+
+        sha40_re = re.compile(r"uses:\s+actions/(?:checkout|setup-python)@[0-9a-f]{40}\b")
+        action_text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertTrue(sha40_re.search(action_text), "action.yml must pin setup-python by 40-hex SHA")
+        self.assertIn("--manifest=$INPUT_MANIFEST", action_text)
+        self.assertEqual(len(sha40_re.findall(ci_text)), 2, "ci.yml must pin checkout and setup-python by 40-hex SHA")
+        self.assertIn('test "$FAIL_CODE" = "2"', ci_text)
 
 
 if __name__ == "__main__":

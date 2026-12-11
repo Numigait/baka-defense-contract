@@ -14,3 +14,11 @@ venv/
 htmlcov/
 .DS_Store
 Thumbs.db
+.env
+.env.*
+*.pem
+*.key
+.vscode/
+.idea/
+*.log
+*.tmp

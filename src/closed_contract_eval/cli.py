@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -24,7 +26,19 @@ from closed_contract_eval import (
     write_integrity_manifest,
 )
 from closed_contract_eval.citations import extract_citations_from_text
-from closed_contract_eval.drift import _write_json_atomic_safe
+from closed_contract_eval.drift import (
+    _check_raw_ancestors_no_reparse,
+    _check_raw_prefix_walk_no_reparse,
+    _write_json_atomic_safe,
+)
+from closed_contract_eval.scope import (
+    has_control_chars,
+    is_reserved_windows_name,
+    is_symlink_or_reparse,
+)
+
+_MAX_CLI_INPUT_BYTES = 10 * 1024 * 1024
+_CLI_READ_CHUNK_BYTES = 65536
 
 _ALLOWED_CONTRACT_KEYS: frozenset[str] = frozenset(
     {
@@ -73,13 +87,88 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant is forbidden: {token!r}")
 
 
-def _load_json_file(path: str, label: str, *, require_object: bool = False) -> Any:
+def _read_regular_text_bounded(
+    path: str,
+    label: str,
+    *,
+    max_bytes: int = _MAX_CLI_INPUT_BYTES,
+) -> str:
     if not isinstance(path, str) or not path.strip():
         raise RuntimeError(f"Invalid empty {label} file path")
+    if has_control_chars(path):
+        raise RuntimeError(f"Invalid {label} file path: control characters are forbidden")
+
     try:
-        raw = Path(path).read_text(encoding="utf-8")
+        _check_raw_prefix_walk_no_reparse(path)
+    except ValueError as exc:
+        raise RuntimeError(f"Unsafe {label} file path {path!r}: {exc}") from exc
+
+    abs_path = Path(os.path.abspath(path))
+    if is_reserved_windows_name(abs_path.name):
+        raise RuntimeError(f"Unsafe {label} file path {path!r}: reserved Windows device name")
+    try:
+        _check_raw_ancestors_no_reparse(abs_path)
+    except ValueError as exc:
+        raise RuntimeError(f"Unsafe {label} file path {path!r}: {exc}") from exc
+
+    try:
+        st_before = os.lstat(abs_path)
     except OSError as exc:
         raise RuntimeError(f"Unable to read {label} file {path!r}: {exc.strerror or exc}") from exc
+
+    if is_symlink_or_reparse(st_before):
+        raise RuntimeError(f"Refusing to read symlink or reparse point for {label} file {path!r}")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise RuntimeError(f"Refusing to read non-regular {label} file {path!r}")
+    if st_before.st_size > max_bytes:
+        raise RuntimeError(
+            f"{label} file {path!r} exceeds maximum allowed size ({max_bytes} bytes)"
+        )
+
+    flags = os.O_RDONLY
+    for attr in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, attr, 0)
+
+    try:
+        fd = os.open(os.fspath(abs_path), flags)
+    except OSError as exc:
+        raise RuntimeError(f"Unable to read {label} file {path!r}: {exc.strerror or exc}") from exc
+
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        st_open = os.fstat(fd)
+        if not stat.S_ISREG(st_open.st_mode):
+            raise RuntimeError(f"Refusing to read non-regular {label} file {path!r}")
+        if not os.path.samestat(st_before, st_open):
+            raise RuntimeError(f"Concurrent path swap detected while opening {label} file {path!r}")
+        if st_open.st_size > max_bytes:
+            raise RuntimeError(
+                f"{label} file {path!r} exceeds maximum allowed size ({max_bytes} bytes)"
+            )
+        while True:
+            chunk = os.read(fd, _CLI_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(
+                    f"{label} file {path!r} exceeds maximum allowed size ({max_bytes} bytes)"
+                )
+            chunks.append(chunk)
+    except OSError as exc:
+        raise RuntimeError(f"Unable to read {label} file {path!r}: {exc.strerror or exc}") from exc
+    finally:
+        os.close(fd)
+
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"Invalid UTF-8 in {label} file {path!r}: {exc.reason}") from exc
+
+
+def _load_json_file(path: str, label: str, *, require_object: bool = False) -> Any:
+    raw = _read_regular_text_bounded(path, label)
     try:
         data = json.loads(
             raw,
@@ -109,10 +198,7 @@ def _load_citations_file(path: str, fmt: str) -> list[Any]:
             return list(data)
         raise RuntimeError("Citations JSON must be a list or an object containing a 'citations' list")
 
-    try:
-        raw_text = Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise RuntimeError(f"Unable to read citations text file {path!r}: {exc.strerror or exc}") from exc
+    raw_text = _read_regular_text_bounded(path, "citations text")
     return extract_citations_from_text(raw_text)
 
 

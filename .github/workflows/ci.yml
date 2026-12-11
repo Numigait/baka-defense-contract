@@ -20,12 +20,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -41,8 +41,8 @@ jobs:
           require-citations: "true"
           python-version: ${{ matrix.python-version }}
 
-      - name: Test composite GitHub Action (FAIL path outputs)
-        id: action_fail
+      - name: Test composite GitHub Action (input error exit-code=1)
+        id: action_err
         continue-on-error: true
         uses: ./
         with:
@@ -51,12 +51,24 @@ jobs:
           citations-format: "json"
           python-version: ${{ matrix.python-version }}
 
-      - name: Verify composite Action outputs on both PASS and FAIL
+      - name: Test composite GitHub Action (verification FAIL exit-code=2)
+        id: action_fail
+        continue-on-error: true
+        uses: ./
+        with:
+          root: "."
+          require-citations: "true"
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify composite Action outputs on PASS, FAIL, and input error
         shell: bash
         env:
           PASS_OK: ${{ steps.action_pass.outputs.passed }}
           PASS_CODE: ${{ steps.action_pass.outputs.exit-code }}
           PASS_REPORT: ${{ steps.action_pass.outputs.report-path }}
+          ERR_OK: ${{ steps.action_err.outputs.passed }}
+          ERR_CODE: ${{ steps.action_err.outputs.exit-code }}
+          ERR_REPORT: ${{ steps.action_err.outputs.report-path }}
           FAIL_OK: ${{ steps.action_fail.outputs.passed }}
           FAIL_CODE: ${{ steps.action_fail.outputs.exit-code }}
           FAIL_REPORT: ${{ steps.action_fail.outputs.report-path }}
@@ -65,9 +77,12 @@ jobs:
           test "$PASS_OK" = "true"
           test "$PASS_CODE" = "0"
           test -s "$PASS_REPORT"
+          test "$ERR_OK" = "false"
+          test "$ERR_CODE" = "1"
+          test -n "$ERR_REPORT"
           test "$FAIL_OK" = "false"
-          test "$FAIL_CODE" = "1"
-          test -n "$FAIL_REPORT"
+          test "$FAIL_CODE" = "2"
+          test -s "$FAIL_REPORT"
 
       - name: Verify package installation and CLI entry point
         shell: bash
