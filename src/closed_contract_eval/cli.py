@@ -91,8 +91,9 @@ def _read_regular_text_bounded(
     path: str,
     label: str,
     *,
-    max_bytes: int = _MAX_CLI_INPUT_BYTES,
+    max_bytes: int | None = None,
 ) -> str:
+    limit = _MAX_CLI_INPUT_BYTES if max_bytes is None else max_bytes
     if not isinstance(path, str) or not path.strip():
         raise RuntimeError(f"Invalid empty {label} file path")
     if has_control_chars(path):
@@ -120,9 +121,9 @@ def _read_regular_text_bounded(
         raise RuntimeError(f"Refusing to read symlink or reparse point for {label} file {path!r}")
     if not stat.S_ISREG(st_before.st_mode):
         raise RuntimeError(f"Refusing to read non-regular {label} file {path!r}")
-    if st_before.st_size > max_bytes:
+    if st_before.st_size > limit:
         raise RuntimeError(
-            f"{label} file {path!r} exceeds maximum allowed size ({max_bytes} bytes)"
+            f"{label} file {path!r} exceeds maximum allowed size ({limit} bytes)"
         )
 
     flags = os.O_RDONLY
@@ -142,18 +143,18 @@ def _read_regular_text_bounded(
             raise RuntimeError(f"Refusing to read non-regular {label} file {path!r}")
         if not os.path.samestat(st_before, st_open):
             raise RuntimeError(f"Concurrent path swap detected while opening {label} file {path!r}")
-        if st_open.st_size > max_bytes:
+        if st_open.st_size > limit:
             raise RuntimeError(
-                f"{label} file {path!r} exceeds maximum allowed size ({max_bytes} bytes)"
+                f"{label} file {path!r} exceeds maximum allowed size ({limit} bytes)"
             )
         while True:
             chunk = os.read(fd, _CLI_READ_CHUNK_BYTES)
             if not chunk:
                 break
             total += len(chunk)
-            if total > max_bytes:
+            if total > limit:
                 raise RuntimeError(
-                    f"{label} file {path!r} exceeds maximum allowed size ({max_bytes} bytes)"
+                    f"{label} file {path!r} exceeds maximum allowed size ({limit} bytes)"
                 )
             chunks.append(chunk)
     except OSError as exc:
