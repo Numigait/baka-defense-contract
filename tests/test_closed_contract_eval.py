@@ -1592,7 +1592,7 @@ class TestIntegrityDriftAndPublicSkills(unittest.TestCase):
         self.assertEqual(hygiene["residue_count"], 0)
 
         handoff_text = (REPO_ROOT / "skills" / "context-handoff-relay" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertNotIn("loops/<slug>/PLAN.md", handoff_text)
+        self.assertIn("docs/handoffs/<task-slug>.md", handoff_text)
 
     def test_v021_cli_input_confinement_and_action_hardening(self) -> None:
         import re
@@ -1646,25 +1646,63 @@ class TestIntegrityDriftAndPublicSkills(unittest.TestCase):
             self.assertEqual(c_dir, 1)
             self.assertIn("non-regular", e_dir.lower())
 
-            # 3. UNC path and Windows reserved device names rejected
-            c_unc, _, _ = self._run_cli_inproc(
-                ["verify-citations", "--root", str(root), "--input", "\\\\attacker.invalid\\share\\c.json"]
-            )
-            self.assertEqual(c_unc, 1)
+            # 3. UNC path and Windows reserved device names (leaf & parent) rejected BEFORE any os.lstat call
+            with mock.patch("closed_contract_eval.cli.os.lstat") as mock_cli_lstat, mock.patch(
+                "closed_contract_eval.drift.os.lstat"
+            ) as mock_drift_lstat:
+                c_unc, _, e_unc = self._run_cli_inproc(
+                    ["verify-citations", "--root", str(root), "--input", "\\\\attacker.invalid\\share\\c.json"]
+                )
+                self.assertEqual(c_unc, 1)
+                self.assertIn("unc", e_unc.lower())
+                mock_cli_lstat.assert_not_called()
+                mock_drift_lstat.assert_not_called()
 
-            c_dev, _, e_dev = self._run_cli_inproc(
-                ["verify-citations", "--root", str(root), "--input", str(Path(tmp) / "CON.json")]
-            )
-            self.assertEqual(c_dev, 1)
-            self.assertIn("reserved", e_dev.lower())
+                c_dev, _, e_dev = self._run_cli_inproc(
+                    ["verify-citations", "--root", str(root), "--input", str(Path(tmp) / "CON.json")]
+                )
+                self.assertEqual(c_dev, 1)
+                self.assertIn("reserved", e_dev.lower())
+                mock_cli_lstat.assert_not_called()
+                mock_drift_lstat.assert_not_called()
 
-            # 4. Oversized CLI input rejected fail-closed
+                c_parent_dev, _, e_parent_dev = self._run_cli_inproc(
+                    ["verify-citations", "--root", str(root), "--input", str(Path(tmp) / "CON" / "cit.json")]
+                )
+                self.assertEqual(c_parent_dev, 1)
+                self.assertIn("reserved", e_parent_dev.lower())
+                mock_cli_lstat.assert_not_called()
+                mock_drift_lstat.assert_not_called()
+
+            # 4. Oversized CLI input rejected fail-closed (stat check AND streaming read check)
             with mock.patch.object(cli_mod, "_MAX_CLI_INPUT_BYTES", 64):
                 c_big, _, e_big = self._run_cli_inproc(
                     ["verify-citations", "--root", str(root), "--input", str(big_file)]
                 )
             self.assertEqual(c_big, 1)
             self.assertIn("maximum allowed size", e_big.lower())
+
+            # Streaming ceiling check when st_size is small/0 but os.read returns more bytes than limit
+            real_os_read = os.read
+            stream_reads = iter([b"{" + b" " * 40, b" " * 40, b""])
+            with mock.patch.object(cli_mod, "_MAX_CLI_INPUT_BYTES", 64), mock.patch(
+                "closed_contract_eval.cli.os.read", side_effect=lambda fd, n: next(stream_reads)
+            ):
+                c_stream, _, e_stream = self._run_cli_inproc(
+                    ["verify-citations", "--root", str(root), "--input", str(good_cit)]
+                )
+            self.assertEqual(c_stream, 1)
+            self.assertIn("maximum allowed size", e_stream.lower())
+            _ = real_os_read
+
+            # Invalid UTF-8 rejected cleanly
+            bad_utf8 = Path(tmp) / "bad_utf8.md"
+            bad_utf8.write_bytes(b"\xff\xfe\xfd")
+            c_utf8, _, e_utf8 = self._run_cli_inproc(
+                ["verify-citations", "--root", str(root), "--input", str(bad_utf8), "--format", "text"]
+            )
+            self.assertEqual(c_utf8, 1)
+            self.assertIn("invalid utf-8", e_utf8.lower())
 
             # 5. TOCTOU swap rejected fail-closed
             with mock.patch("closed_contract_eval.cli.os.path.samestat", return_value=False):

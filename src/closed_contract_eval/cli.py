@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -87,6 +88,18 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant is forbidden: {token!r}")
 
 
+def _check_raw_segments_not_reserved(raw_path: str, label: str) -> None:
+    """Reject Windows reserved device names on every raw path segment BEFORE any os.lstat call."""
+    tail = raw_path
+    if len(tail) >= 2 and tail[0].isascii() and tail[0].isalpha() and tail[1] == ":":
+        tail = tail[2:]
+    for seg in re.split(r"[/\\]", tail):
+        if seg in ("", ".", ".."):
+            continue
+        if is_reserved_windows_name(seg):
+            raise RuntimeError(f"Unsafe {label} file path {raw_path!r}: reserved Windows device name")
+
+
 def _read_regular_text_bounded(
     path: str,
     label: str,
@@ -98,6 +111,8 @@ def _read_regular_text_bounded(
         raise RuntimeError(f"Invalid empty {label} file path")
     if has_control_chars(path):
         raise RuntimeError(f"Invalid {label} file path: control characters are forbidden")
+
+    _check_raw_segments_not_reserved(path, label)
 
     try:
         _check_raw_prefix_walk_no_reparse(path)
