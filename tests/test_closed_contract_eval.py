@@ -1745,6 +1745,183 @@ class TestIntegrityDriftAndPublicSkills(unittest.TestCase):
         self.assertEqual(len(sha40_re.findall(ci_text)), 2, "ci.yml must pin checkout and setup-python by 40-hex SHA")
         self.assertIn('test "$FAIL_CODE" = "2"', ci_text)
 
+    def test_malformed_wide_encoding_fail_closed_and_drift_sensitive_exclusions(self) -> None:
+        fake_tok = _join("s", "k", "-", "p", "r", "o", "j", "-", "Z" * 32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Malformed UTF-16 BOM + trailing odd byte (previously fell back to UTF-8 binary_file & passed=True!)
+            (root / "bad_utf16_secret.env").write_bytes(
+                (f"OPENAI_API_KEY={fake_tok}\n").encode("utf-16") + b"\x41"
+            )
+            # 2) Malformed UTF-32 BOM + truncated trailing byte without secret -> still fail-closed (passed=False)
+            (root / "bad_utf32_nosig.txt").write_bytes("hello world\n".encode("utf-32") + b"\x00")
+            # 3) BOM-less UTF-16LE + odd trailing byte embedding a secret
+            (root / "bad_bomless_utf16.env").write_bytes(
+                (f"OPENAI_API_KEY={fake_tok}\n").encode("utf-16-le") + b"\x41"
+            )
+            # 4) BOM-less UTF-32-LE & UTF-32-BE (valid and truncated malformed)
+            (root / "bomless_utf32le.env").write_bytes(
+                (f"OPENAI_API_KEY={fake_tok}\n").encode("utf-32-le")
+            )
+            (root / "bomless_utf32be.env").write_bytes(
+                (f"OPENAI_API_KEY={fake_tok}\n").encode("utf-32-be")
+            )
+            (root / "bad_bomless_utf32le.env").write_bytes(
+                (f"OPENAI_API_KEY={fake_tok}\n").encode("utf-32-le") + b"\x41"
+            )
+            (root / "bad_bomless_utf32be_nosig.txt").write_bytes(
+                "clean utf32be text\n".encode("utf-32-be") + b"\x41"
+            )
+            res = scan_residues_and_secrets(root)
+            self.assertFalse(res["passed"])
+            err_by_path = {e["path"]: e["code"] for e in res["errors"]}
+            self.assertEqual(err_by_path.get("bad_utf16_secret.env"), "malformed_wide_encoding")
+            self.assertEqual(err_by_path.get("bad_utf32_nosig.txt"), "malformed_wide_encoding")
+            self.assertEqual(err_by_path.get("bad_bomless_utf16.env"), "malformed_wide_encoding")
+            self.assertEqual(err_by_path.get("bad_bomless_utf32le.env"), "malformed_wide_encoding")
+            self.assertEqual(err_by_path.get("bad_bomless_utf32be_nosig.txt"), "malformed_wide_encoding")
+            secret_paths = {s["path"] for s in res["secrets"]}
+            self.assertIn("bad_utf16_secret.env", secret_paths)
+            self.assertIn("bad_bomless_utf16.env", secret_paths)
+            self.assertIn("bomless_utf32le.env", secret_paths)
+            self.assertIn("bomless_utf32be.env", secret_paths)
+            self.assertIn("bad_bomless_utf32le.env", secret_paths)
+
+        # 4) Sensitive extensions/filenames excluded from drift hashing (never opened or hashed)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            _write_text(root, "src/ok.py", "X = 1\n")
+            sensitive_files = (
+                "certs/tls.pem",
+                "certs/server.key",
+                "rdagent.env",
+                ".env.rdagent",
+                ".vault_key",
+            )
+            for rel in sensitive_files:
+                _write_text(root, rel, "DO_NOT_OPEN\n")
+
+            from closed_contract_eval import drift as drift_mod
+
+            opened: list[str] = []
+            real_open = drift_mod.open_regular_file_confined
+
+            def _spy_open(root_resolved: Path, rel_parts: tuple[str, ...]) -> int:
+                opened.append("/".join(rel_parts))
+                return real_open(root_resolved, rel_parts)
+
+            with mock.patch.object(drift_mod, "open_regular_file_confined", side_effect=_spy_open):
+                manifest = build_integrity_manifest(root, include_globs=["**"])
+            self.assertEqual(manifest["anomalies"], [])
+            self.assertEqual(list(manifest["files"].keys()), ["src/ok.py"])
+            self.assertEqual(opened, ["src/ok.py"])
+            self.assertGreaterEqual(manifest["excluded_skipped"], len(sensitive_files))
+
+    def test_windows_toctou_confined_open_and_linear_yaml_prefix_scan(self) -> None:
+        from closed_contract_eval import hygiene as hygiene_mod
+        from closed_contract_eval import scope as scope_mod
+
+        # 1) Linear-time YAML prefix check equivalence and O(L) anti-DoS guarantee
+        tricky_lines = (
+            "   - export my_token: abcd1234",
+            "   export token: abcd1234",
+            "   - \"token\": abcd1234",
+            "   hello world token: abcd1234",
+            "   - foo bar token: abcd1234",
+            "   \"a\" token: abcd1234",
+            "  -   token: abcd1234",
+            "export_token: abcd1234",
+        )
+        for ln in tricky_lines:
+            lim = hygiene_mod._yaml_key_prefix_limit(ln)
+            for k in range(len(ln) + 1):
+                expected = hygiene_mod._YAML_KEY_PREFIX_RE.fullmatch(ln[:k]) is not None
+                self.assertEqual(k <= lim, expected, f"Mismatch on {ln!r} at k={k} (lim={lim})")
+
+        # ~100 KB line with 4000 real >=16-char `api_key: ...` prose matches must compute YAML prefix ONCE
+        long_prose = "prose " + (_join("a", "p", "i", "_", "k", "e", "y", ": ") + "AbCdEfGh12345678 ") * 4000
+        t0 = time.perf_counter()
+        with mock.patch.object(
+            hygiene_mod,
+            "_yaml_key_prefix_limit",
+            wraps=hygiene_mod._yaml_key_prefix_limit,
+        ) as spy_yaml:
+            findings = scan_text_for_secrets(long_prose)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(findings, [])
+        self.assertEqual(spy_yaml.call_count, 1)
+        self.assertLess(elapsed, 0.5, f"Unquoted YAML colon scan too slow: {elapsed:.4f}s")
+
+        # 2) Non-dir_fd confined open (Windows path) fails closed on TOCTOU samestat swap and reparse point
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sub = root / "sub"
+            sub.mkdir()
+            target = sub / "safe.py"
+            target.write_bytes(b"X = 1\n")
+
+            # Normal open succeeds and returns readable fd
+            fd = scope_mod.open_regular_file_confined(root, ("sub", "safe.py"))
+            try:
+                self.assertEqual(os.read(fd, 64), b"X = 1\n")
+            finally:
+                os.close(fd)
+
+            # Force non-dir_fd branch so both POSIX and Windows CI verify TOCTOU guards
+            with mock.patch.object(scope_mod.os, "supports_dir_fd", set()):
+                # 2a) samestat mismatch between pre-open lstat and fstat -> NotRegularFileError + fd closed
+                with mock.patch.object(
+                    scope_mod.os, "close", wraps=os.close
+                ) as spy_close_2a, mock.patch.object(
+                    scope_mod.os.path, "samestat", return_value=False
+                ):
+                    with self.assertRaises(NotRegularFileError):
+                        scope_mod.open_regular_file_confined(root, ("sub", "safe.py"))
+                self.assertEqual(spy_close_2a.call_count, 1)
+
+                # 2b) Reparse point injected on ancestor directory -> NotRegularFileError
+                real_lstat = os.lstat
+
+                def _fake_reparse_ancestor(p: Any) -> Any:
+                    st = real_lstat(p)
+                    if Path(p) == sub:
+                        return SimpleNamespace(
+                            st_mode=st.st_mode,
+                            st_dev=st.st_dev,
+                            st_ino=st.st_ino,
+                            st_file_attributes=FILE_ATTRIBUTE_REPARSE_POINT,
+                        )
+                    return st
+
+                with mock.patch.object(scope_mod.os, "lstat", side_effect=_fake_reparse_ancestor):
+                    with self.assertRaises(NotRegularFileError):
+                        scope_mod.open_regular_file_confined(root, ("sub", "safe.py"))
+
+                # 2c) Post-open reparse swap on target -> NotRegularFileError + fd closed
+                calls = {"n": 0}
+
+                def _fake_post_open_swap(p: Any) -> Any:
+                    st = real_lstat(p)
+                    if Path(p) == target:
+                        calls["n"] += 1
+                        if calls["n"] >= 2:
+                            return SimpleNamespace(
+                                st_mode=st.st_mode,
+                                st_dev=st.st_dev,
+                                st_ino=st.st_ino,
+                                st_file_attributes=FILE_ATTRIBUTE_REPARSE_POINT,
+                            )
+                    return st
+
+                with mock.patch.object(
+                    scope_mod.os, "close", wraps=os.close
+                ) as spy_close_2c, mock.patch.object(
+                    scope_mod.os, "lstat", side_effect=_fake_post_open_swap
+                ):
+                    with self.assertRaises(NotRegularFileError):
+                        scope_mod.open_regular_file_confined(root, ("sub", "safe.py"))
+                self.assertEqual(spy_close_2c.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

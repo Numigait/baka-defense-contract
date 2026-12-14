@@ -44,6 +44,7 @@ _SCHEME_CHARS: frozenset[str] = frozenset(
 
 _CODE_EXPR_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.]*(?:\[[^\]]*\]|\([^)]*\))\Z", re.ASCII)
 _YAML_KEY_PREFIX_RE = re.compile(r"\A[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?(?:[\"']?[A-Za-z0-9_.-]*)\Z", re.ASCII)
+_YAML_KEY_PREFIX_SCAN_RE = re.compile(r"\A[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?(?:[\"']?[A-Za-z0-9_.-]*)", re.ASCII)
 
 _PLACEHOLDER_LOWER_VALUES: frozenset[str] = frozenset(
     {
@@ -286,8 +287,21 @@ def _looks_like_placeholder(value: str) -> bool:
     return False
 
 
-def _is_non_secret_unquoted_value(line: str, match_start: int, is_colon_sep: bool, value: str) -> bool:
-    """Filter prose, doc URLs, and code expressions from unquoted KV matches."""
+def _yaml_key_prefix_limit(line: str) -> int:
+    """Return the maximum prefix end offset in `line` matching `_YAML_KEY_PREFIX_RE` in O(L) time."""
+    m = _YAML_KEY_PREFIX_SCAN_RE.match(line)
+    return m.end() if m is not None else 0
+
+
+def _is_non_secret_unquoted_value(
+    line: str,
+    match_start: int,
+    is_colon_sep: bool,
+    value: str,
+    *,
+    yaml_prefix_end: int | None = None,
+) -> bool:
+    """Filter prose, doc URLs, and code expressions from unquoted KV matches in O(1) per match."""
     if _looks_like_placeholder(value):
         return True
     lowered = value.lower()
@@ -296,8 +310,8 @@ def _is_non_secret_unquoted_value(line: str, match_start: int, is_colon_sep: boo
     if _CODE_EXPR_RE.fullmatch(value):
         return True
     if is_colon_sep:
-        prefix = line[:match_start]
-        if not _YAML_KEY_PREFIX_RE.fullmatch(prefix):
+        limit = _yaml_key_prefix_limit(line) if yaml_prefix_end is None else yaml_prefix_end
+        if match_start > limit:
             return True
         if value.isalpha() and (value.islower() or value.isupper()):
             return True
@@ -323,6 +337,7 @@ def scan_text_for_secrets(text: str, rel_path: str = "<memory>") -> list[dict[st
         if not line:
             continue
         line_lower: str | None = None
+        yaml_prefix_end: int | None = None
         has_eq = "=" in line
         has_colon = ":" in line
         has_kv_sep = has_eq or has_colon
@@ -378,7 +393,15 @@ def scan_text_for_secrets(text: str, rel_path: str = "<memory>") -> list[dict[st
                     if start > 0 and line[start - 1] in _ALNUM_CHARS:
                         continue
                     is_colon_sep = match.group(3) is not None
-                    if _is_non_secret_unquoted_value(line, start, is_colon_sep, match.group(4)):
+                    if is_colon_sep and yaml_prefix_end is None:
+                        yaml_prefix_end = _yaml_key_prefix_limit(line)
+                    if _is_non_secret_unquoted_value(
+                        line,
+                        start,
+                        is_colon_sep,
+                        match.group(4),
+                        yaml_prefix_end=yaml_prefix_end,
+                    ):
                         continue
                     rule_out = "secret_kv_pair"
                 else:
@@ -405,35 +428,66 @@ def _is_ignored(rel_path: str, ignore_patterns: Sequence[str]) -> bool:
     return any(match_glob(rel_path, pat, case_sensitive=case_sensitive) for pat in ignore_patterns)
 
 
-def _decode_utf16_or_utf32_if_text(raw: bytes) -> str | None:
-    """Detect BOM-prefixed or BOM-less UTF-16/UTF-32 text files (e.g. PowerShell .env)."""
+def _decode_utf16_or_utf32_if_text(raw: bytes) -> tuple[str | None, bool]:
+    """Detect BOM-prefixed or BOM-less UTF-16/UTF-32 text files (e.g. PowerShell .env).
+
+    Returns `(decoded_text, is_malformed_wide)`. When wide-encoding markers are present
+    but decoding raises `UnicodeDecodeError` (e.g. truncated byte or lone surrogate),
+    returns `(lossy_decoded_text, True)` so secrets are still scanned AND callers fail closed.
+    """
     if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         try:
-            return raw.decode("utf-32")
+            return raw.decode("utf-32"), False
         except UnicodeDecodeError:
-            return None
+            return raw.decode("utf-32", errors="replace"), True
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
-            return raw.decode("utf-16")
+            return raw.decode("utf-16"), False
         except UnicodeDecodeError:
-            return None
+            return raw.decode("utf-16", errors="replace"), True
 
     sample = raw[:_BINARY_SNIFF_BYTES]
-    if len(sample) >= 4 and len(raw) % 2 == 0 and b"\x00" in sample:
-        half = len(sample) // 2
-        even_nulls = sample[0::2].count(0)
-        odd_nulls = sample[1::2].count(0)
-        if odd_nulls >= max(2, int(half * 0.35)) and even_nulls <= int(half * 0.05):
-            try:
-                return raw.decode("utf-16-le")
-            except UnicodeDecodeError:
-                return None
-        if even_nulls >= max(2, int(half * 0.35)) and odd_nulls <= int(half * 0.05):
-            try:
-                return raw.decode("utf-16-be")
-            except UnicodeDecodeError:
-                return None
-    return None
+    if b"\x00" in sample:
+        # Check BOM-less UTF-32-LE / UTF-32-BE before UTF-16 (3 NULs per 4-byte ASCII char)
+        quad_len = len(sample) - (len(sample) % 4)
+        if quad_len >= 8:
+            sample_quad = sample[:quad_len]
+            n_quads = quad_len // 4
+            n0 = sample_quad[0::4].count(0)
+            n1 = sample_quad[1::4].count(0)
+            n2 = sample_quad[2::4].count(0)
+            n3 = sample_quad[3::4].count(0)
+            min_hi = max(2, int(n_quads * 0.85))
+            min_mid = max(2, int(n_quads * 0.35))
+            max_lo = int(n_quads * 0.05)
+            if n0 <= max_lo and n1 >= min_mid and n2 >= min_hi and n3 >= min_hi:
+                try:
+                    return raw.decode("utf-32-le"), False
+                except UnicodeDecodeError:
+                    return raw.decode("utf-32-le", errors="replace"), True
+            if n3 <= max_lo and n2 >= min_mid and n0 >= min_hi and n1 >= min_hi:
+                try:
+                    return raw.decode("utf-32-be"), False
+                except UnicodeDecodeError:
+                    return raw.decode("utf-32-be", errors="replace"), True
+
+        even_len = len(sample) - (len(sample) % 2)
+        if even_len >= 4:
+            sample_even = sample[:even_len]
+            half = even_len // 2
+            even_nulls = sample_even[0::2].count(0)
+            odd_nulls = sample_even[1::2].count(0)
+            if odd_nulls >= max(2, int(half * 0.35)) and even_nulls <= int(half * 0.05):
+                try:
+                    return raw.decode("utf-16-le"), False
+                except UnicodeDecodeError:
+                    return raw.decode("utf-16-le", errors="replace"), True
+            if even_nulls >= max(2, int(half * 0.35)) and odd_nulls <= int(half * 0.05):
+                try:
+                    return raw.decode("utf-16-be"), False
+                except UnicodeDecodeError:
+                    return raw.decode("utf-16-be", errors="replace"), True
+    return None, False
 
 
 def _read_text_for_scan(
@@ -467,8 +521,10 @@ def _read_text_for_scan(
         return None, "oversized_unscannable_file"
 
     exceeded_soft_cap = len(raw) > max_bytes
-    utf_wide = _decode_utf16_or_utf32_if_text(raw)
+    utf_wide, malformed_wide = _decode_utf16_or_utf32_if_text(raw)
     if utf_wide is not None:
+        if malformed_wide:
+            return utf_wide, "malformed_wide_encoding"
         return utf_wide, ("file_too_large" if exceeded_soft_cap else None)
 
     if b"\x00" in raw[:_BINARY_SNIFF_BYTES]:
@@ -653,6 +709,18 @@ def scan_residues_and_secrets(
                         "code": "file_too_large",
                         "path": rel_path,
                         "detail": f"File exceeds hard secret-scan ceiling ({_HARD_STREAM_SCAN_LIMIT} bytes)",
+                    }
+                )
+                continue
+
+            if skip_reason == "malformed_wide_encoding":
+                if text is not None:
+                    secrets.extend(scan_text_for_secrets(text, rel_path=rel_path))
+                errors.append(
+                    {
+                        "code": "malformed_wide_encoding",
+                        "path": rel_path,
+                        "detail": "Malformed UTF-16/UTF-32 byte sequence detected (fail-closed)",
                     }
                 )
                 continue

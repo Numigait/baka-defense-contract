@@ -227,8 +227,120 @@ def safe_resolve_root(root: str | Path) -> Path:
     return root_path.resolve(strict=True)
 
 
+_WIN32_NO_REPARSE_API: tuple[Any, Any, Any, Any, int] | None = None
+
+
+def _get_win32_no_reparse_api() -> tuple[Any, Any, Any, Any, int]:
+    """Lazily initialize Win32 kernel32 bindings and structs once per process."""
+    global _WIN32_NO_REPARSE_API
+    if _WIN32_NO_REPARSE_API is not None:
+        return _WIN32_NO_REPARSE_API
+
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FILETIME),
+            ("ftLastAccessTime", _FILETIME),
+            ("ftLastWriteTime", _FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel32.GetFileType.restype = wintypes.DWORD
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    invalid_handle_value = ctypes.c_void_p(-1).value
+    _WIN32_NO_REPARSE_API = (ctypes, msvcrt, kernel32, _BY_HANDLE_FILE_INFORMATION, invalid_handle_value)
+    return _WIN32_NO_REPARSE_API
+
+
+def _open_regular_file_windows_no_reparse(target_path: Path) -> int:
+    """Open `target_path` on Windows with FILE_FLAG_OPEN_REPARSE_POINT and verify regular disk file."""
+    ctypes_mod, msvcrt_mod, kernel32, bhfi_cls, invalid_handle_value = _get_win32_no_reparse_api()
+
+    generic_read = 0x80000000
+    file_share_all = 0x00000007
+    open_existing = 3
+    file_flag_open_reparse_point = 0x00200000
+    file_attribute_directory = 0x10
+    file_type_disk = 0x0001
+
+    handle = kernel32.CreateFileW(
+        os.fspath(target_path),
+        generic_read,
+        file_share_all,
+        None,
+        open_existing,
+        file_flag_open_reparse_point,
+        None,
+    )
+    if not handle or handle == invalid_handle_value:
+        raise ctypes_mod.WinError(ctypes_mod.get_last_error())
+
+    transferred = False
+    try:
+        if kernel32.GetFileType(handle) != file_type_disk:
+            raise NotRegularFileError("Target is not a regular disk file")
+        info = bhfi_cls()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes_mod.byref(info)):
+            raise ctypes_mod.WinError(ctypes_mod.get_last_error())
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise NotRegularFileError("Target is a symlink or reparse point")
+        if info.dwFileAttributes & file_attribute_directory:
+            raise NotRegularFileError("Target is a directory, not a regular file")
+        fd = msvcrt_mod.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
+        transferred = True
+        return fd
+    finally:
+        if not transferred:
+            kernel32.CloseHandle(handle)
+
+
+def _verify_ancestors_no_reparse(root_resolved: Path, rel_parts: Sequence[str]) -> Path:
+    """Walk `root_resolved` and intermediate directories via lstat, failing closed on any reparse point."""
+    cur = root_resolved
+    st_root = os.lstat(cur)
+    if is_symlink_or_reparse(st_root) or not stat.S_ISDIR(st_root.st_mode):
+        raise NotRegularFileError("Root directory became invalid or reparse point")
+    for part in rel_parts[:-1]:
+        cur = cur / part
+        st_dir = os.lstat(cur)
+        if is_symlink_or_reparse(st_dir) or not stat.S_ISDIR(st_dir.st_mode):
+            raise NotRegularFileError(f"Ancestor directory is a symlink or reparse point: {part!r}")
+    return cur / rel_parts[-1]
+
+
 def open_regular_file_confined(root_resolved: Path, rel_parts: Sequence[str]) -> int:
-    """Open a regular file safely under root_resolved using O_NONBLOCK and dir_fd when available."""
+    """Open a regular file safely under root_resolved without following symlinks or reparse points."""
     if not rel_parts:
         raise ValueError("Relative path segments must not be empty")
 
@@ -258,14 +370,37 @@ def open_regular_file_confined(root_resolved: Path, rel_parts: Sequence[str]) ->
             fd = os.open(rel_parts[-1], file_flags, dir_fd=dir_fd)
         finally:
             os.close(dir_fd)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise NotRegularFileError("Target is not a regular file")
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+
+    # Non-dir_fd platforms (notably Windows): pre-open ancestor+target lstat, atomic no-reparse open,
+    # and post-open (st_dev, st_ino) + ancestor re-verification (strictly fail-closed against TOCTOU).
+    target_path = _verify_ancestors_no_reparse(root_resolved, rel_parts)
+    st_pre = os.lstat(target_path)
+    if is_symlink_or_reparse(st_pre) or not stat.S_ISREG(st_pre.st_mode):
+        raise NotRegularFileError("Target is not a regular file or is a reparse point")
+
+    if os.name == "nt":
+        fd = _open_regular_file_windows_no_reparse(target_path)
     else:
-        target_path = root_resolved.joinpath(*rel_parts)
         fd = os.open(os.fspath(target_path), file_flags)
 
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise NotRegularFileError("Target is not a regular file")
+        if not os.path.samestat(st_pre, fst):
+            raise NotRegularFileError("TOCTOU swap detected between lstat and open")
+        _verify_ancestors_no_reparse(root_resolved, rel_parts)
+        st_post = os.lstat(target_path)
+        if is_symlink_or_reparse(st_post) or not os.path.samestat(st_post, fst):
+            raise NotRegularFileError("TOCTOU swap or reparse point detected after open")
     except Exception:
         os.close(fd)
         raise

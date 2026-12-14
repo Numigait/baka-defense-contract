@@ -36,9 +36,21 @@ SCHEMA_EXTENSIONS: frozenset[str] = frozenset({".json", ".md", ".yaml", ".yml"})
 EXCLUDED_FILENAMES: frozenset[str] = frozenset(
     {
         ".env",
+        ".env.rdagent",
+        ".env.encrypted",
+        "rdagent.env",
+        ".vault_key",
         "settings.json",
         "mcp_config.json",
     }
+)
+EXCLUDED_EXTENSIONS: tuple[str, ...] = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".kdbx",
+    ".ppk",
 )
 EXCLUDED_NAME_SUBSTRINGS: tuple[str, ...] = (
     "secret",
@@ -71,7 +83,12 @@ _CHUNK_SIZE = 65536
 def is_excluded_sensitive_name(name: str) -> bool:
     """Return True if a filename or directory name matches hardcoded secret exclusions."""
     low = name.lower()
-    if low in EXCLUDED_FILENAMES or low.startswith(".env."):
+    if (
+        low in EXCLUDED_FILENAMES
+        or low.startswith(".env.")
+        or low.endswith(".env")
+        or low.endswith(EXCLUDED_EXTENSIONS)
+    ):
         return True
     return any(part in low for part in EXCLUDED_NAME_SUBSTRINGS)
 
